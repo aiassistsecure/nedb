@@ -753,6 +753,25 @@ impl SortedIndexes {
         }
     }
 
+    /// Insert many (value, hash) mappings for one (coll, field) under a
+    /// single index lock, in caller order. Semantically identical to
+    /// calling `insert` for each entry in order — bucket push order, and
+    /// therefore ORDER BY tie order, is preserved — but a batch writer
+    /// pays the DashMap lock and the key clones once per (coll, field)
+    /// group instead of once per document.
+    pub fn insert_batch(&self, coll: &str, field: &str, entries: &[(&Value, &str)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let key = (coll.to_string(), field.to_string());
+        if let Some(mut idx) = self.inner.get_mut(&key) {
+            for (value, hash) in entries {
+                let ov = OrderedValue::from(*value);
+                idx.entry(ov).or_default().push(hash.to_string());
+            }
+        }
+    }
+
     /// Remove a hash from the index (on overwrite/delete of a doc version).
     pub fn remove(&self, coll: &str, field: &str, value: &Value, hash: &str) {
         let key = (coll.to_string(), field.to_string());
