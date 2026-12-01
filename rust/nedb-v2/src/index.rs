@@ -166,8 +166,9 @@ pub struct IdIndex {
     mem:       Option<Arc<dashmap::DashMap<(String, String), String>>>,
     /// Optional live-id lookup by collection, backed by the ordinary disk WAL.
     hydrated:  OnceLock<DashMap<String, BTreeMap<String, String>>>,
-    /// Mutations during a background scan, folded in at publication.
-    hydration_changes: Option<Mutex<LivePointerUpdates>>,
+    /// Current pointers learned by foreground reads and mutations during a
+    /// background scan. Mutations always supersede a read-through entry.
+    hydration_changes: Option<Mutex<WarmingPointers>>,
     /// WAL write buffer — disk-backed mode buffers here, flushed to disk periodically.
     write_buf: Arc<dashmap::DashMap<(String, String), Option<String>>>,  // None = tombstone
     /// Serializes flushes. A leaf's tmp path is derived from the leaf
@@ -181,6 +182,12 @@ pub struct IdIndex {
 }
 
 type LivePointerUpdates = HashMap<(String, String), Option<String>>;
+
+#[derive(Default)]
+struct WarmingPointers {
+    writes: LivePointerUpdates,
+    reads: HashMap<(String, String), String>,
+}
 
 impl IdIndex {
     pub fn new(db_root: &Path) -> Result<Self> {
@@ -203,7 +210,7 @@ impl IdIndex {
     }
 
     pub(crate) fn prepare_background_hydration(&mut self) {
-        self.hydration_changes = Some(Mutex::new(HashMap::new()));
+        self.hydration_changes = Some(Mutex::new(WarmingPointers::default()));
     }
 
     pub(crate) fn is_hydrated(&self) -> bool {
@@ -221,11 +228,8 @@ impl IdIndex {
             return Ok(true);
         }
         let overlay: LivePointerUpdates = {
-            let mut changes = self.hydration_changes.as_ref()
+            let _changes = self.hydration_changes.as_ref()
                 .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
-            if let Some(updates) = changes.as_deref_mut() {
-                updates.clear();
-            }
             self.write_buf.iter().map(|entry| (entry.key().clone(), entry.value().clone())).collect()
         };
         let hydrated = DashMap::new();
@@ -274,7 +278,7 @@ impl IdIndex {
                     // read_dir. Its mutation is folded in before publication.
                     if matches!(&hash, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
                         && self.hydration_changes.as_ref().is_some_and(|updates| {
-                            updates.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key)
+                            updates.lock().unwrap_or_else(|p| p.into_inner()).writes.contains_key(&key)
                         })
                     {
                         continue;
@@ -303,7 +307,8 @@ impl IdIndex {
         let mut changes = self.hydration_changes.as_ref()
             .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
         if let Some(updates) = changes.as_deref_mut() {
-            for ((coll, id), hash) in updates.drain() {
+            updates.reads = HashMap::new();
+            for ((coll, id), hash) in updates.writes.drain() {
                 let mut rows = hydrated.entry(coll).or_default();
                 match hash {
                     Some(hash) => { rows.insert(id, hash); }
@@ -483,6 +488,13 @@ impl IdIndex {
         }
         // Check WAL buffer first — may have an unflushed write or tombstone
         let key = (coll.to_string(), id.to_string());
+        if let Some(warming) = &self.hydration_changes {
+            let pointers = warming.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(current) = pointers.writes.get(&key) {
+                return current.clone();
+            }
+            if let Some(hash) = pointers.reads.get(&key) { return Some(hash.clone()); }
+        }
         if let Some(entry) = self.write_buf.get(&key) {
             return entry.value().clone();  // None = tombstoned
         }
@@ -499,7 +511,17 @@ impl IdIndex {
             }
         };
         let h = content.trim().to_string();
-        if h.is_empty() { None } else { Some(h) }
+        if h.is_empty() { return None; }
+        if let Some(warming) = &self.hydration_changes {
+            let mut pointers = warming.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(index) = self.hydrated.get() {
+                return index.get(coll).and_then(|rows| rows.get(id).cloned());
+            }
+            // A writer may have changed or deleted the id during disk I/O.
+            if let Some(current) = pointers.writes.get(&key) { return current.clone(); }
+            pointers.reads.insert(key, h.clone());
+        }
+        Some(h)
     }
 
     /// Set the current object hash for a document.
@@ -523,7 +545,7 @@ impl IdIndex {
             return Ok(rows.insert(id.to_owned(), hash.to_owned()));
         }
         if let Some(updates) = changes.as_deref_mut() {
-            updates.insert((coll.to_owned(), id.to_owned()), Some(hash.to_owned()));
+            updates.writes.insert((coll.to_owned(), id.to_owned()), Some(hash.to_owned()));
         }
         // WAL: buffer the update, no disk I/O here
         self.write_buf.insert(
@@ -626,7 +648,7 @@ impl IdIndex {
             return Ok(rows.remove(id));
         }
         if let Some(updates) = changes.as_deref_mut() {
-            updates.insert((coll.to_owned(), id.to_owned()), None);
+            updates.writes.insert((coll.to_owned(), id.to_owned()), None);
         }
         // WAL tombstone: None value means "delete this file on flush"
         self.write_buf.insert((coll.to_string(), id.to_string()), None);
@@ -865,10 +887,16 @@ mod tests {
             }).unwrap()
         });
         scan_paused.recv().unwrap();
+        // While the verifier is paused, a second foreground read can use the
+        // canonical pointer learned by the first. The WAL still wins on edit.
+        assert_eq!(index.get("docs", "keep").as_deref(), Some("original"));
+        assert_eq!(index.hydration_changes.as_ref().unwrap().lock().unwrap().reads.len(), 1);
         index.set("docs", "keep", "updated").unwrap();
         index.remove("docs", "delete").unwrap();
         index.set("docs", "new", "created").unwrap();
         index.try_flush_write_buf().unwrap();
+        assert_eq!(index.get("docs", "keep").as_deref(), Some("updated"));
+        assert_eq!(index.get("docs", "delete"), None);
         resume.send(()).unwrap();
         assert!(worker.join().unwrap());
         assert_eq!(index.list_ids("docs"), vec!["keep", "new"]);
