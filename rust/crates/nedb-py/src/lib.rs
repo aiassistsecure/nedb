@@ -324,6 +324,20 @@ impl NedbCore {
         tampered.is_empty()
     }
 
+    /// Verify-backend resolution (upcycling S5), mirroring the Python
+    /// core's `nedb.verify` report: (requested, active, fell_back,
+    /// detail). `requested` is the NEDB_VERIFY_BACKEND preference
+    /// (auto/cpu/gpu); `active` is the backend that actually runs.
+    fn verify_backend(&self) -> (String, String, bool, String) {
+        let report = self.inner.verify_backend_report();
+        (
+            report.requested.as_str().to_string(),
+            report.active.clone(),
+            report.fell_back,
+            report.detail.clone(),
+        )
+    }
+
     fn head(&self) -> String { self.inner.head() }
 
     fn seq(&self) -> u64 {

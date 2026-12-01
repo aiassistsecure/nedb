@@ -127,6 +127,10 @@ pub struct Db {
     /// integrity operations continue to use the authoritative object store.
     hydrated_live:      Option<DashMap<String, Node>>,
     hydration_service:  Option<HydrationService>,
+    /// Batch BLAKE2b verify backend resolved at open (upcycling S5):
+    /// CPU by default, GPU when detected and requested. Resolution is
+    /// total — opening a Db can never fail because of it.
+    verify_backend:     crate::verify::VerifyBackendHandle,
     /// Deleted id → its tombstone hash. The GRAVEYARD.
     ///
     /// `id_index` answers "what is the current version of this key?", so a
@@ -223,6 +227,8 @@ impl Db {
             id_index:       IdIndex::in_memory(),
             hydrated_live:  None,
             hydration_service: None,
+            verify_backend: crate::verify::select_verify_backend(
+                crate::verify::VerifyPreference::from_env()),
             del_index:      IdIndex::in_memory(),
             sorted_indexes: SortedIndexes::new(),
             graph:          GraphStore::in_memory(),
@@ -326,6 +332,8 @@ impl Db {
             id_index,
             hydrated_live: None,
             hydration_service: None,
+            verify_backend: crate::verify::select_verify_backend(
+                crate::verify::VerifyPreference::from_env()),
             del_index,
             sorted_indexes,
             graph,
@@ -1911,6 +1919,22 @@ impl Db {
     }
 
     /// Verify tamper-evidence of all objects.
+    /// The verify-backend resolution for this Db (upcycling S5):
+    /// what was requested, what actually runs, and whether an
+    /// explicit GPU request fell back to CPU.
+    pub fn verify_backend_report(&self) -> &crate::verify::VerifyBackendReport {
+        &self.verify_backend.report
+    }
+
+    /// Batch-verify object contents against their expected hashes on
+    /// the resolved backend. Verdicts are definitional —
+    /// `blake2b(content) == expected_hash` per item, in order — on
+    /// every backend; this is the seam the parallel hydration verify
+    /// stage (S4) composes with.
+    pub fn verify_object_batch(&self, items: &[crate::verify::VerifyItem]) -> Vec<bool> {
+        self.verify_backend.verify_batch(items)
+    }
+
     pub fn verify(&self) -> (usize, Vec<String>) {
         self.objects.verify_all()
     }
