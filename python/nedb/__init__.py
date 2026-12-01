@@ -21,6 +21,7 @@ as ``nedb._native`` (``nedb.__has_native__`` reports whether it loaded).
 from __future__ import annotations
 
 from .engine import NEDB, PreconditionFailed
+from .ingest import ingest_csv, ingest_csv_text, IngestError
 from .log import Op, OpLog, ReplayError
 from .client import (
     NedbClient, op_put, op_del,

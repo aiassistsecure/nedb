@@ -36,6 +36,7 @@ pub mod branch;
 pub mod merge;
 pub mod conflict;
 pub mod migrate;
+pub mod ingest;
 pub mod db;
 mod hydration_checkpoint;
 pub mod exit;
