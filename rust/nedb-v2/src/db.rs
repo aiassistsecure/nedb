@@ -466,7 +466,7 @@ impl Db {
             let mut checked = 0;
             let service = self.hydration_service.as_ref().expect("checkpoint service");
             let yield_to_reads = || {
-                while service.foreground_scans.load(Ordering::Acquire) != 0 {
+                while self.id_index.pointers_ready() && service.foreground_scans.load(Ordering::Acquire) != 0 {
                     if cancelled() { return true; }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
@@ -1772,17 +1772,17 @@ impl Db {
 
     /// List all documents in a collection, returning current versions.
     pub fn list(&self, coll: &str) -> Vec<Node> {
-        if let Some(hashes) = self.id_index.hydrated_hashes(coll) {
-            return hashes.into_iter().filter_map(|hash| self.read_live(&hash)).collect();
-        }
         struct ForegroundScan<'a>(&'a AtomicU64);
         impl Drop for ForegroundScan<'_> {
             fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
         }
-        let _scan = self.hydration_service.as_ref().map(|service| {
+        let _scan = self.hydration_service.as_ref().filter(|_| !self.id_index.is_hydrated()).map(|service| {
             service.foreground_scans.fetch_add(1, Ordering::AcqRel);
             ForegroundScan(&service.foreground_scans)
         });
+        if let Some(hashes) = self.id_index.hydrated_hashes(coll) {
+            return hashes.into_iter().filter_map(|hash| self.read_live(&hash)).collect();
+        }
         self.id_index
             .list_ids(coll)
             .into_iter()

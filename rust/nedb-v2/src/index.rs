@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use dashmap::DashMap;
 use serde_json::Value;
@@ -166,6 +167,7 @@ pub struct IdIndex {
     mem:       Option<Arc<dashmap::DashMap<(String, String), String>>>,
     /// Optional live-id lookup by collection, backed by the ordinary disk WAL.
     hydrated:  OnceLock<DashMap<String, BTreeMap<String, String>>>,
+    verified: AtomicBool,
     /// Current pointers learned by foreground reads and mutations during a
     /// background scan. Mutations always supersede a read-through entry.
     hydration_changes: Option<Mutex<WarmingPointers>>,
@@ -193,7 +195,7 @@ impl IdIndex {
     pub fn new(db_root: &Path) -> Result<Self> {
         let root = db_root.join("indexes");
         fs::create_dir_all(&root)?;
-        Ok(Self { root, mem: None, hydrated: OnceLock::new(), hydration_changes: None, write_buf: Arc::new(dashmap::DashMap::new()),
+        Ok(Self { root, mem: None, hydrated: OnceLock::new(), verified: AtomicBool::new(false), hydration_changes: None, write_buf: Arc::new(dashmap::DashMap::new()),
                   flush_lock: std::sync::Mutex::new(()) })
     }
 
@@ -203,6 +205,7 @@ impl IdIndex {
             root:      PathBuf::from(":memory:"),
             mem:       Some(Arc::new(dashmap::DashMap::new())),
             hydrated:  OnceLock::new(),
+            verified: AtomicBool::new(false),
             hydration_changes: None,
             write_buf: Arc::new(dashmap::DashMap::new()),
             flush_lock: std::sync::Mutex::new(()),
@@ -214,6 +217,10 @@ impl IdIndex {
     }
 
     pub(crate) fn is_hydrated(&self) -> bool {
+        self.verified.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn pointers_ready(&self) -> bool {
         self.hydrated.get().is_some()
     }
 
@@ -227,6 +234,25 @@ impl IdIndex {
         if self.is_hydrated() {
             return Ok(true);
         }
+        if !self.pointers_ready() && !self.load_pointers(&cancelled)? {
+            return Ok(false);
+        }
+        // Snapshot one collection at a time; never hold a live index guard
+        // while waiting for disk or for a foreground query.
+        let index = self.hydrated.get().expect("live pointer index");
+        let collections: Vec<_> = index.iter().map(|entry| entry.key().clone()).collect();
+        for coll in collections {
+            let rows = index.get(&coll).map(|rows| rows.clone()).unwrap_or_default();
+            for (id, hash) in rows {
+                if cancelled() { return Ok(false); }
+                load_live(&coll, &id, &hash)?;
+            }
+        }
+        self.verified.store(true, Ordering::Release);
+        Ok(true)
+    }
+
+    fn load_pointers(&self, cancelled: &impl Fn() -> bool) -> Result<bool> {
         let overlay: LivePointerUpdates = {
             let _changes = self.hydration_changes.as_ref()
                 .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
@@ -294,14 +320,6 @@ impl IdIndex {
         for ((coll, id), hash) in overlay {
             if let Some(hash) = hash {
                 hydrated.entry(coll).or_default().insert(id, hash);
-            }
-        }
-        for rows in &hydrated {
-            for (id, hash) in rows.value() {
-                if cancelled() {
-                    return Ok(false);
-                }
-                load_live(rows.key(), id, hash)?;
             }
         }
         let mut changes = self.hydration_changes.as_ref()
@@ -537,7 +555,7 @@ impl IdIndex {
             mem.insert((coll.to_string(), id.to_string()), hash.to_string());
             return Ok(None);
         }
-        let mut changes = self.hydration_changes.as_ref().filter(|_| !self.is_hydrated())
+        let mut changes = self.hydration_changes.as_ref().filter(|_| !self.pointers_ready())
             .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
         if let Some(hydrated) = self.hydrated.get() {
             let mut rows = hydrated.entry(coll.to_owned()).or_default();
@@ -640,7 +658,7 @@ impl IdIndex {
             mem.remove(&(coll.to_string(), id.to_string()));
             return Ok(None);
         }
-        let mut changes = self.hydration_changes.as_ref().filter(|_| !self.is_hydrated())
+        let mut changes = self.hydration_changes.as_ref().filter(|_| !self.pointers_ready())
             .map(|updates| updates.lock().unwrap_or_else(|p| p.into_inner()));
         if let Some(hydrated) = self.hydrated.get() {
             let mut rows = hydrated.entry(coll.to_owned()).or_default();
@@ -861,6 +879,27 @@ impl SortedIndexes {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn foreground_reads_reuse_verified_pointers_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = super::IdIndex::new(dir.path()).unwrap();
+        index.set("docs", "id", "first").unwrap();
+        index.try_flush_write_buf().unwrap();
+        index.prepare_background_hydration();
+        assert_eq!(index.get("docs", "id").as_deref(), Some("first"));
+        // Remove the physical leaf to prove a repeat read does no pointer I/O.
+        std::fs::remove_file(index.path("docs", "id")).unwrap();
+        assert_eq!(index.get("docs", "id").as_deref(), Some("first"));
+        index.set("docs", "id", "second").unwrap();
+        index.try_flush_write_buf().unwrap();
+        assert_eq!(index.get("docs", "id").as_deref(), Some("second"));
+        index.remove("docs", "id").unwrap();
+        index.try_flush_write_buf().unwrap();
+        assert_eq!(index.get("docs", "id"), None);
+        assert!(index.hydrate(|| false, |_, _, _| panic!("deleted id hydrated")).unwrap());
+        assert!(index.list_ids("docs").is_empty());
+    }
+
+    #[test]
     fn background_hydration_merges_writes_deletes_and_flush_during_scan() {
         use std::sync::mpsc::sync_channel;
         use std::sync::Arc;
@@ -887,10 +926,9 @@ mod tests {
             }).unwrap()
         });
         scan_paused.recv().unwrap();
-        // While the verifier is paused, a second foreground read can use the
-        // canonical pointer learned by the first. The WAL still wins on edit.
-        assert_eq!(index.get("docs", "keep").as_deref(), Some("original"));
-        assert_eq!(index.hydration_changes.as_ref().unwrap().lock().unwrap().reads.len(), 1);
+        assert!(index.pointers_ready());
+        assert!(!index.is_hydrated());
+        assert_eq!(index.hydrated_hashes("docs").unwrap().len(), 2);
         index.set("docs", "keep", "updated").unwrap();
         index.remove("docs", "delete").unwrap();
         index.set("docs", "new", "created").unwrap();
