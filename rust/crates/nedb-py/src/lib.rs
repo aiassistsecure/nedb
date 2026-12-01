@@ -177,6 +177,24 @@ impl NedbCore {
             .map_err(jerr)
     }
 
+    /// Bulk CSV ingest (upcycling S1): the nedb-writer's mapping
+    /// discipline as a core call — see `nedb_engine::ingest`.
+    /// Returns the summary as JSON: {"table": ..., "rows": ...}.
+    #[pyo3(signature = (csv_path, mapping_path, table=None, batch=None))]
+    fn ingest_csv(
+        &self,
+        csv_path: &str, mapping_path: &str,
+        table: Option<&str>, batch: Option<usize>,
+    ) -> PyResult<String> {
+        let summary = self.inner.ingest_csv(
+            std::path::Path::new(csv_path),
+            std::path::Path::new(mapping_path),
+            table,
+            batch.unwrap_or(0),
+        ).map_err(jerr)?;
+        Ok(serde_json::json!({"table": summary.table, "rows": summary.rows}).to_string())
+    }
+
     #[pyo3(signature = (coll, id, client=None, nonce=None, idem=None))]
     fn delete(
         &self,
