@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use anyhow::Result;
 use dashmap::DashMap;
 use serde_json::Value;
@@ -467,11 +467,13 @@ impl Db {
         true
     }
 
-    fn run_hydration_pass(&self, cancelled: impl Fn() -> bool, refresh: bool) -> Result<()> {
+    fn run_hydration_pass(&self, cancelled: impl Fn() -> bool + Sync, refresh: bool) -> Result<()> {
         let mut published_now = false;
         if !self.id_index.is_hydrated() {
             let Some(live) = &self.hydrated_live else { return Ok(()) };
-            let mut checked = 0;
+            // Loads now run in parallel (see IdIndex::hydrate), so the
+            // progress counter is atomic; the yield cadence is unchanged.
+            let checked = AtomicUsize::new(0);
             let service = self.hydration_service.as_ref().expect("checkpoint service");
             let yield_to_reads = || {
                 while self.id_index.pointers_ready() && service.foreground_scans.load(Ordering::Acquire) != 0 {
@@ -492,8 +494,7 @@ impl Db {
                     }
                 };
                 live.insert(hash.to_owned(), node);
-                checked += 1;
-                if checked % 128 == 0 {
+                if checked.fetch_add(1, Ordering::Relaxed) % 128 == 0 {
                     std::thread::yield_now();
                 }
                 Ok(())
