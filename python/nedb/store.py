@@ -13,6 +13,7 @@ because the version history IS the operation log's effect, replayed.
 from __future__ import annotations
 
 import bisect
+from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
 TOMB = object()  # tombstone marker for deletes
@@ -20,16 +21,66 @@ TOMB = object()  # tombstone marker for deletes
 
 class MVCCStore:
     def __init__(self) -> None:
+        self._history_lock = RLock()
+        self._historical = {}
         self._v: Dict[str, List[Tuple[int, Any]]] = {}
         self._seqs: Dict[str, List[int]] = {}  # parallel seq list for bisect
 
+    def historical_eq(self, coll: str, field: str, value: Any, seq: int):
+        """Return candidate keys in the requested field's historical value bucket."""
+        if not isinstance(value, (str, int, float, bool, type(None))):
+            return None
+        with self._history_lock:
+            fields = self._historical.get(coll, {})
+            if field not in fields:
+                if sum(len(group) for group in self._historical.values()) >= 8:
+                    return None
+                self._historical[coll] = fields
+                fields[field] = ({}, 0)
+                prefix = coll + ":"
+                for key, chain in self._v.items():
+                    if key.startswith(prefix):
+                        for version, doc in chain:
+                            if doc is not TOMB:
+                                self._remember(fields, field, key, version, doc)
+                            if fields[field] is None:
+                                return None
+            state = fields[field]
+            if state is None:
+                return None
+            return {k for k, first in state[0].get(value, {}).items() if first <= seq}
+
+    @staticmethod
+    def _remember(fields, field, key, seq, doc):
+        state = fields[field]
+        if state is None:
+            return
+        buckets, charge = state
+        value = doc.get(field)
+        if not isinstance(value, (str, int, float, bool, type(None))):
+            fields[field] = None
+            return
+        bucket = buckets.setdefault(value, {})
+        if key not in bucket:
+            charge += 256 + 4 * (len(key) + (len(value) if isinstance(value, str) else 0))
+            if charge > 4 * 1024 * 1024:
+                fields[field] = None
+                return
+            bucket[key] = seq
+            fields[field] = (buckets, charge)
+
     def put(self, key: str, value: Any, seq: int) -> None:
-        self._v.setdefault(key, []).append((seq, value))
-        self._seqs.setdefault(key, []).append(seq)
+        with self._history_lock:
+            fields = self._historical.get(key.partition(":")[0], {})
+            for field in fields:
+                self._remember(fields, field, key, seq, value)
+            self._v.setdefault(key, []).append((seq, value))
+            self._seqs.setdefault(key, []).append(seq)
 
     def delete(self, key: str, seq: int) -> None:
-        self._v.setdefault(key, []).append((seq, TOMB))
-        self._seqs.setdefault(key, []).append(seq)
+        with self._history_lock:
+            self._v.setdefault(key, []).append((seq, TOMB))
+            self._seqs.setdefault(key, []).append(seq)
 
     def get(self, key: str, as_of: Optional[int] = None) -> Optional[Any]:
         chain = self._v.get(key)
