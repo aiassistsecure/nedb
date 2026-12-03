@@ -469,6 +469,7 @@ impl Db {
 
     fn run_hydration_pass(&self, cancelled: impl Fn() -> bool + Sync, refresh: bool) -> Result<()> {
         let mut published_now = false;
+        let mut refresh_coverage = false;
         if !self.id_index.is_hydrated() {
             let Some(live) = &self.hydrated_live else { return Ok(()) };
             // Loads now run in parallel (see IdIndex::hydrate), so the
@@ -482,37 +483,54 @@ impl Db {
                 }
                 cancelled()
             };
-            published_now = self.id_index.hydrate(yield_to_reads, |coll, id, hash| {
+            let loaded_missing = AtomicBool::new(false);
+            let hydrated = self.id_index.hydrate(yield_to_reads, |coll, id, hash| {
                 let node = match self.read_hydrated_object(coll, id, hash) {
                     Ok(node) => node,
                     Err(error) => {
                         // Verification is of the canonical object, including
                         // any cached copy that served a read before this pass.
                         live.remove(hash);
+                        loaded_missing.store(true, Ordering::Relaxed);
                         hydration_checkpoint::invalidate(&self.root);
                         return Err(error);
                     }
                 };
-                live.insert(hash.to_owned(), node);
+                if live.insert(hash.to_owned(), node).is_none() {
+                    loaded_missing.store(true, Ordering::Relaxed);
+                }
                 if checked.fetch_add(1, Ordering::Relaxed) % 128 == 0 {
                     std::thread::yield_now();
                 }
                 Ok(())
-            })?;
+            });
+            let coverage_changed = loaded_missing.load(Ordering::Relaxed);
+            if coverage_changed {
+                // Remember changes if cancellation or an invalid canonical
+                // object prevented this pass from completing.
+                *service.checkpoint_version.lock() = None;
+            }
+            published_now = hydrated?;
             if !published_now {
                 return Ok(());
             }
-            live.retain(|hash, node| self.id_index.get(&node.coll, &node.id).as_ref() == Some(hash));
-            eprintln!("nedb: live ID hydration ready ({} cached objects)", live.len());
-            if let Some(service) = &self.hydration_service {
+            let mut removed_stale = false;
+            live.retain(|hash, node| {
+                let keep = self.id_index.get(&node.coll, &node.id).as_ref() == Some(hash);
+                removed_stale |= !keep;
+                keep
+            });
+            refresh_coverage = removed_stale || coverage_changed;
+            if removed_stale {
                 *service.checkpoint_version.lock() = None;
             }
+            eprintln!("nedb: live ID hydration ready ({} cached objects)", live.len());
         }
         if !cancelled() {
             let Some(service) = &self.hydration_service else { return Ok(()) };
             let requested = service.requested.swap(false, Ordering::AcqRel);
-            let forced = requested || published_now;
-            if forced || refresh {
+            let forced = requested || refresh_coverage;
+            if forced || published_now || refresh {
                 let written = self.try_refresh_hydration_checkpoint(forced);
                 if forced && !matches!(written, Ok(true)) {
                     service.requested.store(true, Ordering::Release);
@@ -2627,6 +2645,67 @@ mod tests {
         }
         let error = Db::open_with_hydration(dir.path(), None, true).err().unwrap();
         assert!(error.to_string().contains("empty live id pointer"));
+    }
+
+    #[test]
+    fn warm_hydration_reuses_a_complete_checkpoint() {
+        let dir = tempdir().unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
+        db.flush_all();
+        db.refresh_hydration_checkpoint().unwrap();
+        drop(db);
+
+        // A checkpoint write removes this abandoned temporary file before
+        // replacing the frame. Its presence detects an unnecessary rewrite.
+        let abandoned = dir.path().join("checkpoints/native-live-v1.tmp");
+        std::fs::write(&abandoned, b"abandoned").unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        assert!(!db.id_index.is_hydrated());
+        db.run_hydration_pass(|| false, true).unwrap();
+        assert!(db.id_index.is_hydrated());
+        assert_eq!(db.get("docs", "a").unwrap().hash, node.hash);
+        assert!(abandoned.is_file());
+    }
+
+    #[test]
+    fn warm_hydration_refreshes_an_incomplete_checkpoint_at_the_same_tip() {
+        let dir = tempdir().unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
+        db.flush_all();
+        db.refresh_hydration_checkpoint().unwrap();
+        drop(db);
+
+        let mut checkpoint = hydration_checkpoint::load(dir.path(), None).unwrap().unwrap();
+        checkpoint.nodes.retain(|entry| entry.hash != node.hash);
+        hydration_checkpoint::write(dir.path(), None, &checkpoint).unwrap();
+
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        db.run_hydration_pass(|| false, true).unwrap();
+        let refreshed = hydration_checkpoint::load(dir.path(), None).unwrap().unwrap();
+        assert_eq!(refreshed.seq, checkpoint.seq);
+        assert_eq!(refreshed.head, checkpoint.head);
+        assert!(refreshed.nodes.iter().any(|entry| entry.hash == node.hash));
+    }
+
+    #[test]
+    fn warm_hydration_still_verifies_the_canonical_object() {
+        let dir = tempdir().unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        let node = db.put("docs", "a", serde_json::json!({"n": 7}), vec![], None, None).unwrap();
+        db.flush_all();
+        db.refresh_hydration_checkpoint().unwrap();
+        drop(db);
+
+        let object_path = dir.path().join("objects").join(&node.hash[..2]).join(&node.hash[2..]);
+        std::fs::write(object_path, b"modified").unwrap();
+        let db = Db::open_with_hydration(dir.path(), None, true).unwrap();
+        assert!(db.run_hydration_pass(|| false, true).is_err());
+        assert!(!db.id_index.is_hydrated());
+        assert!(db.get("docs", "a").is_none());
+        assert!(db.verify().1.contains(&node.hash));
+        assert!(hydration_checkpoint::load(dir.path(), None).unwrap().is_none());
     }
 
     #[test]
