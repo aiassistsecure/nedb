@@ -22,10 +22,12 @@ The contract (docs/BENCHMARKS.md prints it next to every result):
 * ONE oracle. Every answer is checked against the value computed from the
   seed data in plain Python. An engine that answers wrong fails the run: a
   fast wrong answer is not a result.
-* MATCHED durability profiles, not shipped defaults:
-    durable  — every commit is on disk before the ack
-    relaxed  — each engine's bounded (~1 s) loss-window mode
-  A leg that cannot honour a profile is reported N/A with the reason.
+* EXPLICIT durability profiles and acknowledgement mechanisms.
+    durable  — request each adapter’s stronger available flush mode
+    relaxed  — use the adapter’s periodic or asynchronous mode
+  Configurations do not establish equivalent power-loss guarantees.
+  NEDB loose objects do not receive per-object fsync in flush().
+  Unsupported profiles are reported N/A with the reason.
 * ONE client language (Python), one machine, engines run one after another.
 
 Run locally (all servers optional — a missing server is SKIPPED loudly):
@@ -449,7 +451,7 @@ class NedbAdapter(Adapter):
     join_model = "neSQL JOIN (native)"
     history_model = "native — every version is kept (AS OF SYSTEM TIME)"
     integrity = "native verify() over the content-addressed DAG"
-    durability = {"durable": "flush() after every commit (WAL + MANIFEST fsync)",
+    durability = {"durable": "flush() after each logical commit (MANIFEST sync, packed object sync when enabled)",
                   "relaxed": "manifest ticker, 1000 ms (NEDB_FLUSH_MS default)"}
 
     def __init__(self):
@@ -1087,6 +1089,9 @@ def main(argv=None) -> int:
                      "orders": len(ds.orders), "order_items": len(ds.items)},
             "refund_wave": len(plan.refund),
             "legacy_refund_warmup": args.legacy_refund_warmup,
+            "nedb_dag_v3": os.environ.get("NEDB_DAG_V3"),
+            "nedb_hydration": os.environ.get("NITRO_NEDB_HYDRATION"),
+            "nedb_flush_ms": os.environ.get("NEDB_FLUSH_MS"),
         },
         "engines": {e: {"label": ENGINE_LABEL[e], "transport": TRANSPORT[e]} for e in engines},
         "skipped": skipped,

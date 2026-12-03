@@ -124,9 +124,11 @@ def render(out: Dict[str, Any]) -> str:
       "transaction, a history list inside `MULTI/EXEC` — and pays for it in the write path and in the query.")
     w("- **Same oracle.** Every answer is checked against the value computed from the seed in plain Python. "
       "A wrong answer fails the run. No engine is scored on a result it got wrong.")
-    w("- **Matched durability, not shipped defaults.** `durable` = every commit on disk before the ack; "
-      "`relaxed` = each engine's bounded (~1 s) loss-window mode. A leg that cannot honour a profile is "
-      "**N/A**, never quietly run in a weaker mode.")
+    w("- **Explicit durability configuration.** The profiles select each adapter’s stronger or relaxed "
+      "configuration. The benchmark checks answers after successful operations. Establishing equivalent "
+      "power-loss guarantees requires separate evidence. NEDB’s flush syncs packed objects when enabled. "
+      "The loose-object path writes and renames object files without per-object fsync. Unsupported profiles "
+      "are marked **N/A**.")
     w("- **Same client and machine.** One Python client process, one runner, engines run one after another. "
       "No foreign-key constraints on any engine, so none pays an integrity cost the others skip.\n")
 
