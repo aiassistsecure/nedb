@@ -25,41 +25,23 @@ fn store_with_doc() -> tempfile::TempDir {
     dir
 }
 
-/// Spawn the CLI against `args`.
-///
-/// The store a test just dropped may still be going through its background
-/// cold-scan, and the scan thread holds the data-dir lock until it finishes —
-/// so a spawn that races the scan fails with "locked by another process"
-/// through no fault of the CLI. Poll for the lock to free (bounded): the same
-/// eventual-property discipline the ticker tests use, never a sleep-guess.
+/// Drive the actual CLI. A parallel test can briefly inherit the fixture
+/// process's open file descriptions between fork and exec. Probing by opening
+/// the store in this process introduces another lock and cannot guarantee
+/// that the child will acquire it. Retry only this fixture's specific lock
+/// error; every other exit, including a lock from another owner, is final.
 fn run(args: &[&str]) -> Output {
-    // When the first arg is a store path that exists, wait for it to be
-    // openable before the real spawn.
-    if let Some(path) = args.get(1) {
-        if std::path::Path::new(path).exists() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                let probe = Db::open(std::path::Path::new(path), None);
-                match probe {
-                    Ok(db) => {
-                        drop(db); // release the lock immediately
-                        break;
-                    }
-                    Err(e) if e.to_string().contains("locked") => {
-                        if std::time::Instant::now() > deadline {
-                            // Give up waiting — run the real spawn and let IT
-                            // report the lock error, so a genuine bug still
-                            // surfaces as a failure with its real message.
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Err(_) => break, // a different error — let the spawn report it
-                }
-            }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let owner = format!("is locked by another process (pid {})", std::process::id());
+    loop {
+        let output = Command::new(BIN).args(args).output().expect("spawn nedb-cli");
+        if output.status.success()
+            || !String::from_utf8_lossy(&output.stderr).contains(&owner)
+            || std::time::Instant::now() >= deadline {
+            return output;
         }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    Command::new(BIN).args(args).output().expect("spawn nedb-cli")
 }
 
 fn stdout(o: &Output) -> String {
