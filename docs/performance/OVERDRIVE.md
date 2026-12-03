@@ -1,6 +1,8 @@
 # Historical SQL and reopen performance
 
-The 2,500-order durable-profile revenue query reached **0.121 ms warm p50**, compared with **6.54 ms** on the previous engine. The unchanged comparison harness measured **52.22× raw** and **51.78× SQLite-normalized** improvement over three paired trials. SQLite measured 1.03 ms on that harness. A separate, faster indexed SQLite rewrite is included below.
+The measurements below cover the earlier loose-object flush implementation. The ext4 measurements and release assessment for the stronger flush implementation are in [Durable commits and first use](DURABLE.md).
+
+The 2,500-order durable-profile revenue query reached **0.126 ms warm p50**, compared with **6.54 ms** on the previous engine. The unchanged comparison harness measured **51.35× raw** and **50.70× SQLite-normalized** improvement over three paired trials. SQLite measured 1.03 ms on that harness. A separate, faster indexed SQLite rewrite is included below.
 
 ## First query after reopen
 
@@ -8,7 +10,7 @@ Five trials per configuration used identical synthetic orders, historical cutoff
 
 ### Bare reopen at 2,500 orders
 
-| Engine | First query, ms | Open + first query, ms | Warm p50, ms | New cutoff after write p50, ms | RSS change, MiB |
+| Engine | First query, ms | Close + reopen + first query, ms | Warm p50, ms | New cutoff after write p50, ms | RSS change, MiB |
 |---|---:|---:|---:|---:|---:|
 | Serial covering build | 30.479 | 34.341 | 0.114 | 0.198 | 0.516 |
 | Shared budget and Rayon, 8 workers | 8.112 | 11.120 | 0.127 | 0.188 | 1.418 |
@@ -16,7 +18,7 @@ Five trials per configuration used identical synthetic orders, historical cutoff
 
 ### Reopen with secondary index registration at 2,500 orders
 
-| Engine | First query, ms | Open + first query, ms | Warm p50, ms | New cutoff after write p50, ms | RSS change, MiB |
+| Engine | First query, ms | Close + reopen + first query, ms | Warm p50, ms | New cutoff after write p50, ms | RSS change, MiB |
 |---|---:|---:|---:|---:|---:|
 | Serial covering build | 25.159 | 145.609 | 0.115 | 0.185 | 0.664 |
 | Shared budget and Rayon, 8 workers | 9.688 | 137.376 | 0.156 | 0.199 | 1.398 |
@@ -26,7 +28,7 @@ The median paired first-use speedups over serial were 3.76× raw and 3.89× SQLi
 
 ### Larger fact table
 
-| Engine | First query, ms | Open + first query, ms | Warm p50, ms | New cutoff after write p50, ms | RSS change, MiB |
+| Engine | First query, ms | Close + reopen + first query, ms | Warm p50, ms | New cutoff after write p50, ms | RSS change, MiB |
 |---|---:|---:|---:|---:|---:|
 | Serial covering build | 185.496 | 197.001 | 109.264 | 110.325 | 0.660 |
 | Shared budget and Rayon, 8 workers | 30.446 | 44.259 | 0.721 | 0.828 | 6.289 |
@@ -50,7 +52,7 @@ The new execution plan writes no projection file. In the 40-refund 2,500-order s
 
 The paired first-use table reports process RSS immediately before and after the query. Allocator reuse and thread stacks affect the delta. The raw samples also include peak process RSS, write p50/p95/p99, file footprints, open and index-registration time, verification time and digests for every checked result sequence.
 
-SQLite used WAL with FULL or NORMAL synchronization. NEDB durable mode called flush after each logical commit. Loose-object flush does not fsync every object file. These profiles establish the requested acknowledgment behavior of each engine. The test did not simulate a power failure. The external-engine run covers PostgreSQL 16.2, Redis 6.2.14 and MongoDB 7.0.15 on disposable local services. The HTTP daemon's durable profile is unavailable.
+SQLite used WAL with FULL or NORMAL synchronization. NEDB durable mode called flush after each logical commit. At that revision loose-object flush did not fsync every object file. These profiles establish the requested acknowledgment behavior of each engine. The test did not simulate a power failure. The external-engine run covers PostgreSQL 16.2, Redis 6.2.14 and MongoDB 7.0.15 on disposable local services. The HTTP daemon's durable profile is unavailable.
 
 The baseline comparison preserves its historical five-refund warm-up in both revisions. The dedicated first-use test makes one initial refund and then queries fresh, distinct cutoffs after further refunds. Every answer is compared with independently computed Python city totals. The indexed SQLite control relaxes no workload semantics. Its two branches combine current paid orders and the earliest qualifying historical version. All fixture orders exist before the initial marker and their customer IDs remain fixed.
 

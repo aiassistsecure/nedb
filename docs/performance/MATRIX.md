@@ -1,5 +1,7 @@
 # SQL performance matrix
 
+The measurements below cover the earlier loose-object flush implementation. The ext4 measurements and release assessment for the stronger flush implementation are in [Durable commits and first use](DURABLE.md).
+
 All throughput and latency values are medians of three trials. Load is rows per second. Other rows use median request latency in microseconds. Ratios above 1 indicate improved NEDB performance. Raw and SQLite-normalized ratios are medians of paired ratios against the immediately preceding engine. The accompanying JSON includes both comparisons, all raw trials, throughput, p95 and p99.
 
 ## 500 orders, durable

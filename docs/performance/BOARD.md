@@ -1,5 +1,7 @@
 # Performance evidence board
 
+The measurements below cover the earlier loose-object flush implementation. The ext4 measurements and release assessment for the stronger flush implementation are in [Durable commits and first use](DURABLE.md).
+
 The initial engine is identified by 5e05c0d. The temporal and general SQL candidate is identified by febb982. The later hand-written covering executor, retained deletion eras, Rayon construction and final allowance are measured separately. Commit IDs in raw local records identify the original builds. The GitHub publication has matching Git trees. Terminal binary SHA-256 digests are included in the evidence archive.
 
 | Workstream | Branch and local revision | Implementation and gate evidence | Remaining dependency |
