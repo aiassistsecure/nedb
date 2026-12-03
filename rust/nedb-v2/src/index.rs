@@ -653,12 +653,27 @@ impl IdIndex {
     }
 
     pub(crate) fn cover_snapshot(&self, coll: &str) -> Result<BTreeMap<String, String>> {
+        let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.read_cover_snapshot(coll)
+    }
+
+    pub(crate) fn cover_pair(&self, left: &str, right: &str)
+        -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+        // Take one stable WAL view for both collections before spawning
+        // Rayon jobs. Workers can then read independent directories together.
+        let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(not(target_arch = "wasm32"))]
+        let (a, b) = rayon::join(|| self.read_cover_snapshot(left), || self.read_cover_snapshot(right));
+        #[cfg(target_arch = "wasm32")]
+        let (a, b) = (self.read_cover_snapshot(left), self.read_cover_snapshot(right));
+        Ok((a?, b?))
+    }
+
+    fn read_cover_snapshot(&self, coll: &str) -> Result<BTreeMap<String, String>> {
         #[cfg(not(target_arch = "wasm32"))]
         use rayon::prelude::*;
         #[cfg(target_arch = "wasm32")]
         use crate::rayon_compat::prelude::*;
-
-        let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
         let bytes = std::sync::atomic::AtomicUsize::new(0);
         let charge = |id: &str| -> Result<()> {
             let size = 160 + id.len();
