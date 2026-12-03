@@ -109,6 +109,7 @@ pub(crate) fn decrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
 
 /// Content-addressed, encrypted, tamper-evident object store.
 pub struct ObjectStore {
+    pub(crate) temporal: crate::temporal::TemporalIndexes,
     root: PathBuf,
     dek:  Option<Dek>,
     /// In-memory store: hash → raw bytes. None = disk-backed (normal mode).
@@ -130,13 +131,14 @@ impl ObjectStore {
         } else {
             None
         };
-        Ok(Self { root, dek, mem: None, seg })
+        Ok(Self { root, dek, mem: None, seg, temporal: Default::default() })
     }
 
     /// Create a pure in-memory object store — no disk, no files.
     pub fn in_memory() -> Self {
         Self {
             root: PathBuf::from(":memory:"),
+            temporal: Default::default(),
             dek:  None,
             mem:  Some(Arc::new(dashmap::DashMap::new())),
             seg:  None,
@@ -178,6 +180,7 @@ impl ObjectStore {
             }
         }
         node.hash = hash.clone();
+        self.temporal.record(node);
         Ok(hash)
     }
 
@@ -229,6 +232,39 @@ impl ObjectStore {
             node.hash = hash.to_string();
         }
         Ok(node)
+    }
+
+    /// Strict enumeration for a derived index. Any unreadable directory,
+    /// portal, or object disqualifies the index. Loose/packed duplicates
+    /// are harmless because recording a posting is idempotent.
+    pub(crate) fn visit_versions(&self, visit: &mut dyn FnMut(&Node) -> bool) -> Result<()> {
+        let read = |hash: &str, visit: &mut dyn FnMut(&Node) -> bool| -> Result<()> {
+            anyhow::ensure!(visit(&self.read(hash)?), "temporal index capacity exceeded");
+            Ok(())
+        };
+        if let Some(mem) = &self.mem {
+            // Release each shard guard before calling read on the same map.
+            for hash in mem.iter().map(|entry| entry.key().clone()).collect::<Vec<_>>() {
+                read(&hash, visit)?;
+            }
+            return Ok(());
+        }
+        if let Some(seg) = &self.seg {
+            for hash in seg.try_all_hashes()? { read(&hash, visit)?; }
+        }
+        for dir in fs::read_dir(&self.root)? {
+            let dir = dir?;
+            let prefix = dir.file_name();
+            let prefix = prefix.to_string_lossy();
+            if prefix.len() != 2 || !dir.file_type()?.is_dir() { continue; }
+            for file in fs::read_dir(dir.path())? {
+                let name = file?.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".tmp") { continue; }
+                read(&format!("{prefix}{name}"), visit)?;
+            }
+        }
+        Ok(())
     }
 
     /// List all object hashes (for startup index rebuild / verify).

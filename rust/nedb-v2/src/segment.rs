@@ -734,6 +734,14 @@ impl SegmentStore {
         out
     }
 
+    pub(crate) fn try_all_hashes(&self) -> Result<Vec<String>> {
+        let mut hashes: Vec<_> = self.index.iter().map(|e| e.key().clone()).collect();
+        if let Some(portals) = &self.portals {
+            for portal in portals { hashes.extend(portal.digests()?.into_iter().map(hex::encode)); }
+        }
+        Ok(hashes)
+    }
+
     /// Flush + fsync the active segment. One durability point per batch.
     pub fn sync(&self) -> Result<()> {
         let mut active = self.active.lock().unwrap();

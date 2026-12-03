@@ -1869,6 +1869,15 @@ impl Db {
         }
     }
 
+    pub(crate) fn historical_candidates(
+        &self, coll: &str, field: &str, seq: u64, lookup: crate::temporal::Lookup,
+    ) -> Option<Vec<Node>> {
+        if !self.has_sorted_index(coll, field) { return None; }
+        let ids = self.objects.temporal.lookup(coll, field, seq, lookup,
+            |visit| self.objects.visit_versions(visit))?;
+        Some(ids.into_iter().filter_map(|id| self.get_as_of(coll, &id, seq)).collect())
+    }
+
     /// Every id in a collection that AS OF must consider: the live ones, plus
     /// the deleted ones whose history is still addressable.
     ///

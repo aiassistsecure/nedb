@@ -1681,6 +1681,32 @@ fn choose_index_plan(db: &Db, coll: &str, pred: &Pred) -> Option<IndexPlan> {
     best.map(|(_, p)| p)
 }
 
+// Current-state cardinalities can be unrelated to the historical distribution.
+// Prefer an indexed equality before considering a bounded walk. A single
+// conjunct suffices: the entire predicate still runs on every candidate.
+fn historical_filter(db: &Db, coll: &str, seq: u64, pred: &Pred) -> Option<Vec<Node>> {
+    use crate::temporal::Lookup;
+    use std::ops::Bound;
+    let mut plans = Vec::new();
+    collect_index_constraints(pred, &mut plans);
+    plans.sort_by_key(|p| matches!(p, IndexPlan::Range { .. }));
+    for plan in plans {
+        let lookup = match &plan {
+            IndexPlan::Values { values, .. } => Lookup::Values(values),
+            IndexPlan::Range { low, high, low_incl, high_incl, .. } => {
+                let bound = |v: Option<&Value>, inclusive| match v {
+                    None => Bound::Unbounded,
+                    Some(v) if inclusive => Bound::Included(OrderedValue::from(v)),
+                    Some(v) => Bound::Excluded(OrderedValue::from(v)),
+                };
+                Lookup::Range(bound(low.as_ref(), *low_incl), bound(high.as_ref(), *high_incl))
+            }
+        };
+        if let Some(rows) = db.historical_candidates(coll, plan.field(), seq, lookup) { return Some(rows); }
+    }
+    None
+}
+
 fn id_point_lookup(pred: &Pred) -> Option<String> {
     match pred {
         Pred::Cmp { field, op, value } if field == "_id" && op == "=" => {
@@ -1772,9 +1798,9 @@ pub fn execute(db: &Db, nql: &str) -> Result<Vec<Value>> {
         // than an erasure. `get_as_of` reaches the chain through the graveyard
         // pointer, and returns nothing for a sequence at or after the
         // tombstone, where the document really is gone.
-        db.list_ids_including_deleted(&q.coll).into_iter()
-            .filter_map(|id| db.get_as_of(&q.coll, &id, seq_target))
-            .collect()
+        q.where_.as_ref().and_then(|p| historical_filter(db, &q.coll, seq_target, p))
+            .unwrap_or_else(|| db.list_ids_including_deleted(&q.coll).into_iter()
+                .filter_map(|id| db.get_as_of(&q.coll, &id, seq_target)).collect())
     } else if let Some(plan) = q.where_.as_ref()
         // An indexed range or point-set scan, when a sorted index covers a
         // field the predicate constrains.
