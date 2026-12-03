@@ -595,6 +595,12 @@ impl IdIndex {
         Some(h)
     }
 
+    fn checked_hash(data: &str) -> Result<String> {
+        let hash = data.trim();
+        anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "invalid ID pointer");
+        Ok(hash.to_owned())
+    }
+
     // A covering scan must distinguish an unreadable pointer from an absent row.
     // Serialize the inventory with WAL drains. Journal stamps cover foreground writes.
     pub(crate) fn published_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
@@ -617,64 +623,95 @@ impl IdIndex {
             if path != raw { result = fs::read_to_string(raw); }
         }
         match result {
-            Ok(data) => {
-                let hash = data.trim();
-                anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "invalid ID pointer");
-                Ok(Some(hash.to_owned()))
-            }
+            Ok(data) => Ok(Some(Self::checked_hash(&data)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
     pub(crate) fn cover_snapshot(&self, coll: &str) -> Result<BTreeMap<String, String>> {
-        use std::collections::BTreeSet;
+        #[cfg(not(target_arch = "wasm32"))]
+        use rayon::prelude::*;
+        #[cfg(target_arch = "wasm32")]
+        use crate::rayon_compat::prelude::*;
+
         let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut ids = BTreeSet::new();
-        let mut bytes = 0;
-        let mut add = |id: String| -> Result<()> {
-            bytes += id.len() + 160;
-            anyhow::ensure!(bytes <= 4 << 20, "covering pointer inventory exceeds budget");
-            ids.insert(id);
+        let bytes = std::sync::atomic::AtomicUsize::new(0);
+        let charge = |id: &str| -> Result<()> {
+            let size = 160 + id.len();
+            anyhow::ensure!(bytes.fetch_add(size, Ordering::Relaxed) + size <= 4 << 20,
+                "covering pointer inventory exceeds budget");
             Ok(())
         };
+        let mut pointers = BTreeMap::new();
         if let Some(mem) = &self.mem {
-            for entry in mem.iter().filter(|e| e.key().0 == coll) { add(entry.key().1.clone())?; }
-        } else if let Some(hydrated) = self.hydrated.get() {
-            if let Some(rows) = hydrated.get(coll) {
-                for id in rows.keys() { add(id.clone())?; }
+            for entry in mem.iter().filter(|e| e.key().0 == coll) {
+                charge(&entry.key().1)?;
+                pointers.insert(entry.key().1.clone(), entry.value().clone());
             }
-        } else {
-            match fs::read_dir(self.root.join(coll).join("id")) {
-                Ok(shards) => for shard in shards {
-                    let shard = shard?;
-                    if !shard.file_type()?.is_dir() { continue; }
-                    for entry in fs::read_dir(shard.path())? {
-                        let entry = entry?;
-                        let name = entry.file_name();
-                        let name = name.to_string_lossy();
-                        if !name.ends_with(".tmp") { add(decode_id(&name))?; }
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            for entry in self.write_buf.iter().filter(|e| e.key().0 == coll) {
-                add(entry.key().1.clone())?;
-            }
+            return Ok(pointers);
         }
-        let ids: Vec<_> = ids.into_iter().collect();
-        let read = |id: &String| self.read_cover_pointer(coll, id);
-        let hashes: Result<Vec<_>> = if ids.len() >= 64 {
-            #[cfg(not(target_arch = "wasm32"))]
-            use rayon::prelude::*;
-            #[cfg(target_arch = "wasm32")]
-            use crate::rayon_compat::prelude::*;
-            ids.par_iter().map(read).collect()
-        } else {
-            ids.iter().map(read).collect()
+        if let Some(hydrated) = self.hydrated.get() {
+            if let Some(rows) = hydrated.get(coll) {
+                for (id, hash) in rows.iter() {
+                    charge(id)?;
+                    pointers.insert(id.clone(), hash.clone());
+                }
+            }
+            return Ok(pointers);
+        }
+
+        let shards = match fs::read_dir(self.root.join(coll).join("id")) {
+            Ok(entries) => {
+                let mut paths = Vec::new();
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() { paths.push(entry.path()); }
+                }
+                paths
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
         };
-        Ok(ids.into_iter().zip(hashes?).filter_map(|(id, hash)| hash.map(|h| (id, h))).collect())
+        let mut overlay = HashMap::new();
+        for e in self.write_buf.iter().filter(|e| e.key().0 == coll) {
+            charge(&e.key().1)?;
+            overlay.insert(e.key().1.clone(), e.value().clone());
+        }
+        // Visit each shard once. Read its pointer while the directory entry is
+        // in hand. Legacy duplicate filenames obey the same encoded-first rule
+        // as point reads. The WAL supersedes any older disk pointer.
+        let read_shard = |shard: &PathBuf| -> Result<Vec<(String, String)>> {
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(shard)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".tmp") { continue; }
+                let id = decode_id(&name);
+                if overlay.contains_key(&id) { continue; }
+                charge(&id)?;
+                let canonical = self.path(coll, &id);
+                let hash = if entry.path() == canonical {
+                    Self::checked_hash(&fs::read_to_string(canonical)?)?
+                } else {
+                    // Includes raw legacy files and misplaced leaves. Match the
+                    // authoritative lookup; arbitrary extra files cannot add IDs.
+                    let Some(hash) = self.read_cover_pointer(coll, &id)? else { continue };
+                    hash
+                };
+                entries.push((id, hash));
+            }
+            Ok(entries)
+        };
+        let reads: Result<Vec<_>> = if shards.len() >= 8 {
+            shards.par_iter().map(read_shard).collect()
+        } else {
+            shards.iter().map(read_shard).collect()
+        };
+        for entries in reads? { pointers.extend(entries); }
+        pointers.extend(overlay.into_iter().filter_map(|(id, h)| h.map(|hash| (id, hash))));
+        Ok(pointers)
     }
 
     /// Set the current object hash for a document.
@@ -1040,6 +1077,33 @@ impl SortedIndexes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn covering_snapshot_honors_encoded_precedence_and_wal_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = IdIndex::new(dir.path()).unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        index.set("docs", "visit:1", &a).unwrap();
+        index.set("docs", "gone", &a).unwrap();
+        index.flush_write_buf();
+        #[cfg(unix)] {
+            let encoded = index.path("docs", "visit:1");
+            let raw = index.raw_path("docs", "visit:1");
+            fs::create_dir_all(raw.parent().unwrap()).unwrap();
+            fs::rename(&encoded, &raw).unwrap();
+            assert_eq!(index.cover_snapshot("docs").unwrap()["visit:1"], a);
+            fs::write(&encoded, &b).unwrap();
+            assert_eq!(index.cover_snapshot("docs").unwrap()["visit:1"], b);
+        }
+        index.remove("docs", "gone").unwrap();
+        index.set("docs", "new", &b).unwrap();
+        let snapshot = index.cover_snapshot("docs").unwrap();
+        assert_eq!(snapshot["new"], b);
+        assert!(!snapshot.contains_key("gone"));
+        fs::write(index.path("docs", "visit:1"), "broken").unwrap();
+        assert!(index.cover_snapshot("docs").is_err());
+    }
+
     #[test]
     fn foreground_reads_reuse_verified_pointers_before_publication() {
         let dir = tempfile::tempdir().unwrap();
