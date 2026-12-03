@@ -237,7 +237,8 @@ jobs:
           fail=0
           for t in test_native test_celebration_v2 test_wrap_family \
                    test_nql_predicates test_nql_shaping \
-                   test_backcompat test_dag_preserved; do
+                   test_backcompat test_dag_preserved test_temporal_differential \
+                   test_native_hydration_checkpoint; do
             echo "::group::$t"
             if python3 "tests/$t.py"; then echo "PASS $t"; else echo "::error title=$t::suite failed"; fail=1; fi
             echo "::endgroup::"
