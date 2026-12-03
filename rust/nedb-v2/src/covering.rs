@@ -9,6 +9,11 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use crate::rayon_compat::prelude::*;
 
 const MAX_TABLES: usize = 4;
 const MAX_BYTES: usize = 4 << 20;
@@ -93,26 +98,33 @@ impl Row {
     }
 }
 
+fn reserve(budget: &AtomicUsize, bytes: usize) -> Option<()> {
+    budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(bytes)).ok()?;
+    Some(())
+}
+
 fn chain(db: &Db, coll: &str, id: &str, mut head: Option<String>,
-         fields: &[String], bytes: &mut usize) -> Option<Vec<Version>> {
+         fields: &[String], bytes: &mut usize, budget: &AtomicUsize) -> Option<Vec<Version>> {
     let mut versions = Vec::new();
     let mut newer = None;
     while let Some(hash) = head {
         let node = db.objects.read(&hash).ok()?;
         if node.coll != coll || node.id != id || newer.is_some_and(|n| n <= node.seq) { return None; }
         let mut cells = Vec::with_capacity(fields.len());
-        *bytes += 128 + 64 * fields.len();
+        let mut cost = 128 + 64 * fields.len();
         for field in fields {
             let value = node.data.get(field).unwrap_or(&Value::Null);
             match value {
-                Value::String(s) => *bytes += s.len(),
+                Value::String(s) => cost += s.len(),
                 Value::Array(_) | Value::Object(_) => return None,
                 _ => {}
             }
-            if *bytes > MAX_BYTES { return None; }
-            cells.push(value.clone());
+            cells.push(value);
         }
-        versions.push(Version { seq: node.seq, cells: cells.into_boxed_slice() });
+        reserve(budget, cost)?;
+        *bytes += cost;
+        let cells = cells.into_iter().cloned().collect();
+        versions.push(Version { seq: node.seq, cells });
         newer = Some(node.seq);
         head = node.prev;
     }
@@ -121,6 +133,30 @@ fn chain(db: &Db, coll: &str, id: &str, mut head: Option<String>,
 }
 
 type Heads = (Option<String>, Option<String>);
+
+fn load_row(db: &Db, coll: &str, id: &str, live: Option<String>, mut deleted: Option<String>,
+            fields: &[String], budget: &AtomicUsize) -> Option<Row> {
+    let mut bytes = 224 + id.len();
+    reserve(budget, bytes)?;
+    let live = chain(db, coll, id, live, fields, &mut bytes, budget)?;
+    let mut grave = Vec::new();
+    let mut newer = None;
+    while let Some(hash) = deleted {
+        let tomb = db.objects.read(&hash).ok()?;
+        if tomb.coll != coll || tomb.data.get("_deleted")?.as_str()? != id
+            || newer.is_some_and(|n| n <= tomb.seq) { return None; }
+        newer = Some(tomb.seq);
+        deleted = match tomb.data.get("_previous_tombstone") {
+            Some(value) => Some(value.as_str()?.to_owned()),
+            None => None,
+        };
+        reserve(budget, 96)?;
+        bytes += 96;
+        grave.push((tomb.seq, chain(db, coll, id, tomb.prev, fields, &mut bytes, budget)?));
+    }
+    grave.reverse();
+    Some(Row { live, grave, bytes })
+}
 
 struct Table {
     coll: String,
@@ -197,33 +233,21 @@ impl Table {
                 heads.entry(id).or_default().1 = Some(hash);
             }
         }
-        for (id, (live, deleted)) in heads {
-            self.remove_row(&id);
-            if live.is_none() && deleted.is_none() { continue; }
-            let mut bytes = 224 + id.len();
-            let load = |head, bytes: &mut usize| chain(db, &self.coll, &id, head, &self.fields, bytes);
-            let read = || {
-                let live = load(live, &mut bytes)?;
-                let mut grave = Vec::new();
-                let mut prior = deleted;
-                let mut newer = None;
-                while let Some(hash) = prior {
-                    let tomb = db.objects.read(&hash).ok()?;
-                    if tomb.coll != self.coll || tomb.data.get("_deleted")?.as_str()? != id
-                        || newer.is_some_and(|n| n <= tomb.seq) { return None; }
-                    newer = Some(tomb.seq);
-                    prior = match tomb.data.get("_previous_tombstone") {
-                        Some(value) => Some(value.as_str()?.to_owned()),
-                        None => None,
-                    };
-                    bytes += 96;
-                    if bytes > MAX_BYTES { return None; }
-                    grave.push((tomb.seq, load(tomb.prev, &mut bytes)?));
-                }
-                grave.reverse();
-                Some(Row { live, grave, bytes })
-            };
-            let Some(mut row) = read() else { return self.decline() };
+        for id in heads.keys() { self.remove_row(id); }
+        let heads: Vec<_> = heads.into_iter().filter(|(_, (l, d))| l.is_some() || d.is_some()).collect();
+        let budget = AtomicUsize::new(MAX_BYTES.checked_sub(self.bytes)?);
+        let load = |(id, (live, grave)): &(String, Heads)| {
+            load_row(db, &self.coll, id, live.clone(), grave.clone(), &self.fields, &budget)
+        };
+        // Only independent document histories fan out. A single history is
+        // read newest-to-oldest. Collection ordering and publication are serial.
+        let rows: Option<Vec<_>> = if heads.len() >= 64 {
+            heads.par_iter().map(load).collect()
+        } else {
+            heads.iter().map(load).collect()
+        };
+        let Some(rows) = rows else { return self.decline() };
+        for ((id, _), mut row) in heads.into_iter().zip(rows) {
             let mut posting_bytes = 0;
             if let Some(i) = self.filter_column {
                 for version in row.versions() {

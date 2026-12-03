@@ -663,11 +663,18 @@ impl IdIndex {
                 add(entry.key().1.clone())?;
             }
         }
-        let mut pointers = BTreeMap::new();
-        for id in ids {
-            if let Some(hash) = self.read_cover_pointer(coll, &id)? { pointers.insert(id, hash); }
-        }
-        Ok(pointers)
+        let ids: Vec<_> = ids.into_iter().collect();
+        let read = |id: &String| self.read_cover_pointer(coll, id);
+        let hashes: Result<Vec<_>> = if ids.len() >= 64 {
+            #[cfg(not(target_arch = "wasm32"))]
+            use rayon::prelude::*;
+            #[cfg(target_arch = "wasm32")]
+            use crate::rayon_compat::prelude::*;
+            ids.par_iter().map(read).collect()
+        } else {
+            ids.iter().map(read).collect()
+        };
+        Ok(ids.into_iter().zip(hashes?).filter_map(|(id, hash)| hash.map(|h| (id, h))).collect())
     }
 
     /// Set the current object hash for a document.

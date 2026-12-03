@@ -93,3 +93,35 @@ fn verified_corruption_invalidates_a_warm_projection() {
     assert!(db.verify().1.contains(&hash));
     assert!(rows(&db,&sql).is_empty());
 }
+
+#[test]
+fn parallel_build_preserves_order_and_all_version_cutoffs() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Db::open(root.path(), None).unwrap();
+    for i in 0..80 {
+        put(&db, "rooms", &format!("r{i}"), json!({"area":format!("zone{}",i%5)}));
+    }
+    for i in 0..320 {
+        put(&db,"tickets",&format!("f{i}"),json!({"state":"open","room":format!("r{}",i%80),"fee":i}));
+    }
+    let first = db.seq.load(Ordering::Acquire)-1;
+    for i in (0..320).step_by(7) { db.delete("tickets",&format!("f{i}")).unwrap(); }
+    let second = db.seq.load(Ordering::Acquire)-1;
+    db.flush_all();
+    drop(db);
+    let mut reference = None;
+    for workers in [1,4] {
+        let db = Arc::new(Db::open(root.path(),None).unwrap());
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+        let actual=pool.install(|| {
+            [first,second].map(|seq| {
+                let sql=query(seq,"","SUM(t.fee)");
+                let result=parity(&db,&sql);
+                assert!(format!("{:?}",rows(&db,&format!("EXPLAIN {sql}"))).contains("Covering group aggregate"));
+                result
+            })
+        });
+        if let Some(prior)=reference.replace(actual.clone()) { assert_eq!(actual,prior); }
+        assert!(db.verify().1.is_empty());
+    }
+}
