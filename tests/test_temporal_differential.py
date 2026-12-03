@@ -182,6 +182,46 @@ class TemporalDifferential(unittest.TestCase):
             self.assertTrue(pair.reference.verify())
             self.assertTrue(pair.native.verify())
 
+    def test_grouped_historical_join_uses_the_same_rows_in_both_engines(self):
+        pair = self.pair
+
+        def put(coll, key, doc):
+            pair.reference.put(coll, key, doc)
+            pair.native.put(coll, key, json.dumps(doc))
+
+        def both(aggregate, cutoff, want, dimension=None):
+            for index, marker in enumerate(cutoff):
+                dim_at = "" if dimension is None else f"AS OF {dimension[index]}"
+                sql = (f"SELECT s.area AS area, {aggregate} AS amount FROM visits AS OF SYSTEM TIME "
+                       f"{marker} v JOIN seats {dim_at} s ON s._id = v.seat "
+                       "WHERE v.kind = 'cut' GROUP BY s.area")
+                actual = sql_exec(pair.reference, sql) if index == 0 else list(map(json.loads, pair.native.query(sql)))
+                self.assertEqual(actual, want)
+
+        put("seats", "one", {"area": "south"})
+        put("seats", "two", {})
+        dims = pair.cutoffs
+        put("visits", "b", {"seat": "one", "kind": "cut", "fee": "12.5"})
+        put("visits", "a", {"seat": "two", "kind": "cut", "fee": None})
+        first = pair.cutoffs
+        put("visits", "c", {"seat": "one", "kind": "cut", "fee": 3.5})
+        second = pair.cutoffs
+        put("seats", "one", {"area": "east"})
+        want = [{"area": None, "amount": None}, {"area": "east", "amount": 12.5}]
+        both("SUM(v.fee)", first, want)
+        pair.reference.delete("visits", "c")
+        pair.native.delete("visits", "c")
+        put("visits", "c", {"seat": "two", "kind": "other", "fee": 200})
+        for reopened in (False, True):
+            if reopened:
+                pair.close()
+                pair.open()
+            both("SUM(v.fee)", first, want)
+            both("AVG(v.fee)", second, [{"area": None, "amount": None}, {"area":"south", "amount":8}], dims)
+            both("COUNT(*)", second, [{"area": None, "amount": 1}, {"area":"east", "amount":2}])
+            self.assertTrue(pair.reference.verify())
+            self.assertTrue(pair.native.verify())
+
     def test_reference_checkpoint_reopen_keeps_pre_checkpoint_cutoffs(self):
         pair = self.pair
         old = {"_id": "appt", "_coll": COLL, "stylist": "dawn", "fee": 15}
