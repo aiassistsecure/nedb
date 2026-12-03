@@ -55,3 +55,39 @@ fn concurrent_explicit_flushes_reopen_every_acknowledged_version() {
     }
     assert!(reopened.verify().1.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_openable_object_that_rejects_fsync_prevents_manifest_publication() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path(), None).unwrap();
+    let put = |value| db.put("visits", "x", json!({"v": value}), vec![], None, None).unwrap();
+    put(1);
+    db.try_flush_all().unwrap();
+    let manifest = dir.path().join("MANIFEST");
+    let durable_manifest = fs::read(&manifest).unwrap();
+
+    let row = put(2);
+    let object = dir.path().join("objects").join(&row.hash[..2]).join(&row.hash[2..]);
+    let backup = object.with_extension("withheld");
+    fs::rename(&object, &backup).unwrap();
+    // Linux opens this device for writing and returns EINVAL from fsync.
+    // Opening the contents alone would acknowledge the new MANIFEST.
+    symlink("/dev/null", &object).unwrap();
+    let error = db.try_flush_all().unwrap_err();
+    assert_eq!(
+        error.root_cause().downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), durable_manifest);
+
+    fs::remove_file(&object).unwrap();
+    fs::rename(backup, object).unwrap();
+    db.try_flush_all().unwrap();
+    drop(db);
+    let reopened = Db::open(dir.path(), None).unwrap();
+    assert_eq!(reopened.get("visits", "x").unwrap().hash, row.hash);
+    assert!(reopened.verify().1.is_empty());
+}
