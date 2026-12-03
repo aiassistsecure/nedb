@@ -131,7 +131,7 @@ class Native:
         self.version = nedb.__version__
         self.core = _native.NedbCore
         self.durability = (
-            "NEDB flush() per batch" if profile == "durable"
+            f"NEDB flush() per batch ({getattr(_native, 'FSYNC_CONTRACT', 'legacy-unspecified')})" if profile == "durable"
             else "NEDB periodic flushing, explicit flush before reopen"
         )
         self.reopen()

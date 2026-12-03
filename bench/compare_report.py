@@ -126,8 +126,8 @@ def render(out: Dict[str, Any]) -> str:
       "A wrong answer fails the run. No engine is scored on a result it got wrong.")
     w("- **Explicit durability configuration.** The profiles select each adapter’s stronger or relaxed "
       "configuration. The benchmark checks answers after successful operations. Establishing equivalent "
-      "power-loss guarantees requires separate evidence. NEDB’s flush syncs packed objects when enabled. "
-      "The loose-object path writes and renames object files without per-object fsync. Unsupported profiles "
+      f"power-loss guarantees requires separate evidence. The tested native build reports its flush "
+      f"coverage as `{m.get('nedb_flush_contract') or 'unspecified by this build'}`. Unsupported profiles "
       "are marked **N/A**.")
     w("- **Same client and machine.** One Python client process, one runner, engines run one after another. "
       "No foreign-key constraints on any engine, so none pays an integrity cost the others skip.\n")

@@ -26,7 +26,7 @@ The contract (docs/BENCHMARKS.md prints it next to every result):
     durable  — request each adapter’s stronger available flush mode
     relaxed  — use the adapter’s periodic or asynchronous mode
   Configurations do not establish equivalent power-loss guarantees.
-  NEDB loose objects do not receive per-object fsync in flush().
+  NEDB flush coverage depends on the native build and storage layout.
   Unsupported profiles are reported N/A with the reason.
 * ONE client language (Python), one machine, engines run one after another.
 
@@ -451,13 +451,14 @@ class NedbAdapter(Adapter):
     join_model = "neSQL JOIN (native)"
     history_model = "native — every version is kept (AS OF SYSTEM TIME)"
     integrity = "native verify() over the content-addressed DAG"
-    durability = {"durable": "flush() after each logical commit (MANIFEST sync, packed object sync when enabled)",
+    durability = {"durable": "explicit flush() after each logical commit; see the tested revision for file and directory coverage",
                   "relaxed": "manifest ticker, 1000 ms (NEDB_FLUSH_MS default)"}
 
     def __init__(self):
         import nedb
         from nedb import _native
         self.nedb = nedb
+        self.flush_contract = getattr(_native, "FSYNC_CONTRACT", "legacy-unspecified")
         self.core = _native.NedbCore
 
     def setup(self, profile):
@@ -1090,6 +1091,8 @@ def main(argv=None) -> int:
             "refund_wave": len(plan.refund),
             "legacy_refund_warmup": args.legacy_refund_warmup,
             "nedb_dag_v3": os.environ.get("NEDB_DAG_V3"),
+            "nedb_fsync_threads": os.environ.get("NEDB_FSYNC_THREADS"),
+            "nedb_flush_contract": getattr(adapters.get("nedb"), "flush_contract", None),
             "nedb_hydration": os.environ.get("NITRO_NEDB_HYDRATION"),
             "nedb_flush_ms": os.environ.get("NEDB_FLUSH_MS"),
         },

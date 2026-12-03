@@ -20,7 +20,7 @@ from pathlib import Path
 PHASE_FIELDS = ("ops_per_s", "p50_us", "p95_us", "p99_us")
 CONFIG_FIELDS = (
     "runner", "orders", "ops", "batch", "rows", "refund_wave",
-    "legacy_refund_warmup", "nedb_dag_v3", "nedb_hydration", "nedb_flush_ms",
+    "legacy_refund_warmup", "nedb_flush_contract", "nedb_dag_v3", "nedb_hydration", "nedb_flush_ms",
 )
 DEFAULTS = {"legacy_refund_warmup": True}
 

@@ -116,6 +116,7 @@ def run(args):
         if verify is not None and not verify["ok"]:
             raise AssertionError(verify)
         return {"verdict":"PASS", "engine_version":adapter.version(), "load_ms":load_ms,
+                "flush_contract":getattr(adapter, "flush_contract", adapter.durability[args.profile]),
                 "reopen_and_index_ms":open_ms, "first_query_ms":first,
                 "warm":distribution(warm), "fresh_after_write":distribution(fresh),
                 "frozen_after_write":distribution(frozen_after_writes), "writes":distribution(writes),
@@ -140,6 +141,7 @@ if __name__ == "__main__":
     args = p.parse_args()
     data = {**vars(args), "json":str(args.json), "python":platform.python_version(),
             "platform":platform.platform(), "rayon_threads":os.environ.get("RAYON_NUM_THREADS"),
+            "fsync_threads":os.environ.get("NEDB_FSYNC_THREADS"),
             "affinity": sorted(os.sched_getaffinity(0))}
     try:
         data.update(run(args))
