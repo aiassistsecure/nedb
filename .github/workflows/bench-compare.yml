@@ -20,6 +20,8 @@
 name: Benchmark (head-to-head)
 
 on:
+  push:
+    branches: [measure/index-probes-v30-10-90]
   workflow_dispatch:
     inputs:
       orders:
@@ -51,7 +53,7 @@ env:
 
 jobs:
   bench:
-    name: head-to-head (${{ inputs.orders }} orders)
+    name: head-to-head (5000 orders)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
@@ -111,7 +113,7 @@ jobs:
       - name: Run the head-to-head
         run: |
           python bench/compare.py \
-            --orders "${{ inputs.orders }}" --ops "${{ inputs.ops }}" \
+            --orders "5000" --ops "400" \
             --require nedb,nedbd,sqlite,postgres,redis,mongo \
             --json bench-results.json --markdown docs/BENCHMARKS.md
 
@@ -147,7 +149,7 @@ jobs:
           git commit -m "docs(bench): head-to-head results, run ${{ github.run_id }}"
           git push origin "$branch"
           gh pr create --base master --head "$branch" \
-            --title "docs(bench): head-to-head results — ${{ inputs.orders }} orders, run ${{ github.run_id }}" \
+            --title "docs(bench): head-to-head results — 5000 orders, run ${{ github.run_id }}" \
             --body "Rendered by the on-demand **Benchmark (head-to-head)** workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. Touches docs/BENCHMARKS.md only." \
           || {
             # The results ARE published (the branch is pushed); only the PR
