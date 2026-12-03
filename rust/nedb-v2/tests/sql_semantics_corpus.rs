@@ -1129,3 +1129,18 @@ fn aggregate_distinct_keeps_order_and_null_semantics() {
     ).unwrap();
     assert_eq!(rows, vec![json!({"entries": ["3", 1, null, 2], "n": 3, "total": 6, "mean": 1.75})]);
 }
+
+#[test]
+fn joined_rows_keep_distinct_payloads_after_fanout_and_null_extension() {
+    let (_, rows) = run_all_strategies(
+        "SELECT e.name, d.dname, p.pname FROM dept d          LEFT JOIN emp e ON d.id = e.dept_id          LEFT JOIN proj p ON e.dept_id = p.dept_id          ORDER BY d.dname, e.name",
+    );
+    assert_eq!(rows, vec![
+        json!({"name": "ada", "dname": "eng", "pname": "apollo"}),
+        json!({"name": "grace", "dname": "eng", "pname": "apollo"}),
+        json!({"name": null, "dname": "ghost", "pname": null}),
+        json!({"name": "rob", "dname": "legal", "pname": null}),
+        json!({"name": null, "dname": "limbo", "pname": null}),
+        json!({"name": "linus", "dname": "ops", "pname": "gemini"}),
+    ]);
+}
