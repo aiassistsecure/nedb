@@ -20,6 +20,7 @@
 
 mod temporal;
 mod covering;
+mod durability;
 pub mod store;
 pub mod verify;
 pub mod segment;

@@ -109,6 +109,7 @@ pub(crate) fn decrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
 
 /// Content-addressed, encrypted, tamper-evident object store.
 pub struct ObjectStore {
+    dirty_files: crate::durability::PendingFiles,
     pub(crate) cover_disabled: std::sync::atomic::AtomicBool,
     pub(crate) temporal: crate::temporal::TemporalIndexes,
     root: PathBuf,
@@ -132,13 +133,14 @@ impl ObjectStore {
         } else {
             None
         };
-        Ok(Self { root, dek, mem: None, seg, temporal: Default::default(), cover_disabled: Default::default() })
+        Ok(Self { dirty_files: Default::default(), root, dek, mem: None, seg, temporal: Default::default(), cover_disabled: Default::default() })
     }
 
     /// Create a pure in-memory object store — no disk, no files.
     pub fn in_memory() -> Self {
         Self {
             root: PathBuf::from(":memory:"),
+            dirty_files: Default::default(),
             temporal: Default::default(),
             cover_disabled: Default::default(),
             dek:  None,
@@ -180,6 +182,7 @@ impl ObjectStore {
                 fs::write(&tmp, &content)?;
                 fs::rename(&tmp, &path)?;
             }
+            self.dirty_files.record(path, &self.root)?;
         }
         node.hash = hash.clone();
         self.temporal.record(node);
@@ -326,11 +329,13 @@ impl ObjectStore {
             }))
     }
 
-    /// Flush durable state for the active segment (v3): one fsync per batch,
-    /// wired into Db::flush_all(). No-op for loose-object and in-memory modes.
+    /// Synchronize every newly written loose object or the active packed segment.
     pub fn sync(&self) -> Result<()> {
         if let Some(ref seg) = self.seg {
             seg.sync()?;
+            crate::durability::sync_directory(&self.root)?;
+        } else if self.mem.is_none() {
+            self.dirty_files.sync(&self.root)?;
         }
         Ok(())
     }

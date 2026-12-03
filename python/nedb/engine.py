@@ -18,6 +18,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional
 
 from .cascade import BlobStore
+from .portal import _fsync_dir
 from . import portal_store as _pstore
 from . import snapshot as _snap
 from . import namespace as _ns
@@ -155,7 +156,15 @@ class NEDB:
 
     # --- persistence (AOF) --------------------------------------------------
     def _open(self, path: str) -> None:
+        parents = []
+        if os.name == "posix":
+            directory = os.path.abspath(path)
+            while not os.path.exists(directory):
+                directory = os.path.dirname(directory)
+                parents.append(directory)
         os.makedirs(path, exist_ok=True)
+        for parent in parents:
+            _fsync_dir(parent)
         self._aof_path = os.path.join(path, "log.aof")
         self._meta_path = os.path.join(path, "meta.json")
         if os.path.exists(self._aof_path) or os.path.exists(self._meta_path):
@@ -175,6 +184,8 @@ class NEDB:
                 self._self_heal_if_needed()
         # Append mode: never truncates the existing log.
         self._aof = open(self._aof_path, "a", encoding="utf-8")
+        if os.name == "posix":
+            _fsync_dir(path)
 
     def _backfill_encrypt_if_needed(self) -> None:
         """Detect a plain-text AOF and rewrite it fully encrypted.
@@ -222,6 +233,8 @@ class NEDB:
             os.fsync(fh_out.fileno())
 
         os.replace(tmp_path, self._aof_path)
+        if os.name == "posix":
+            _fsync_dir(self.path)
         print(f"  [nedb] AOF backfill-encrypt complete.")
 
         # Drop any stale (pre-encryption) snapshot so the next open rebuilds purely
@@ -249,6 +262,8 @@ class NEDB:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self._aof_path)
+        if os.name == "posix":
+            _fsync_dir(self.path)
 
     def _self_heal_if_needed(self) -> None:
         """Repair a structurally-broken hash chain in place.
@@ -408,6 +423,8 @@ class NEDB:
         if self._aof is not None:
             self._aof.flush()
             os.fsync(self._aof.fileno())
+            if os.name == "posix":
+                _fsync_dir(self.path)
 
     def close(self) -> None:
         """Flush and close the append-only log."""

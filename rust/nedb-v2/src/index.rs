@@ -222,6 +222,10 @@ impl IdIndex {
         self.verified.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        !self.write_buf.is_empty()
+    }
+
     pub(crate) fn pointers_ready(&self) -> bool {
         self.hydrated.get().is_some()
     }
@@ -450,8 +454,11 @@ impl IdIndex {
                         if let Some(parent) = path.parent() {
                             fs::create_dir_all(parent)?;
                         }
-                        let tmp = path.with_extension("tmp");
-                        if let Err(e) = fs::write(&tmp, hash) {
+                        // Keep dotted and maximum-length legacy IDs independent.
+                        static TEMP_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let tmp = path.with_file_name(format!("%WAL-{}-{}.tmp", std::process::id(),
+                            TEMP_NUMBER.fetch_add(1, Ordering::Relaxed)));
+                        if let Err(e) = crate::durability::write_and_sync(&tmp, hash.as_bytes()) {
                             // A partial/empty tmp must not be left behind on a
                             // full disk — it consumes the very space needed to
                             // retry, and it is not a valid index leaf.
@@ -486,6 +493,22 @@ impl IdIndex {
                 }
             })
             .collect();
+
+        // Keep all WAL entries retryable if publication of any directory fails.
+        let mut directories = std::collections::BTreeSet::new();
+        for (((coll, id), value), result) in entries.iter().zip(&results) {
+            if result.is_err() { continue; }
+            let dir = self.path(coll, id).parent().expect("ID shard").to_owned();
+            if value.is_none() {
+                match fs::metadata(&dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+            }
+            directories.insert(dir);
+        }
+        crate::durability::sync_directories(directories, self.root.parent().unwrap_or(&self.root))?;
 
         // Clear flushed entries — but ONLY when the write SUCCEEDED, and only
         // when the buffered value is still the exact value we flushed. An

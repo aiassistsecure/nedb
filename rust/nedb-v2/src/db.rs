@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dashmap::DashMap;
 use serde_json::Value;
 use parking_lot::RwLock;
@@ -121,6 +121,7 @@ pub struct ScanStatus {
 }
 
 pub struct Db {
+    commit_gate: parking_lot::RwLock<()>,
     pub(crate) projections: crate::covering::Projections,
     grave_writes: [parking_lot::Mutex<()>; 32],
     pub objects:        ObjectStore,
@@ -237,6 +238,7 @@ impl Db {
             root:           std::path::PathBuf::from(":memory:"),
             _dir_lock:      None,
             projections: Default::default(),
+            commit_gate: Default::default(),
             grave_writes: Default::default(),
             seq:            AtomicU64::new(0),
             head:           RwLock::new(String::new()),
@@ -318,7 +320,7 @@ impl Db {
     }
 
     fn open_with_hydration(db_root: &Path, dek: Option<Dek>, hydrate: bool) -> Result<Self> {
-        std::fs::create_dir_all(db_root)?;
+        crate::durability::create_database_dir(db_root)?;
 
         // Split-brain guard FIRST — refuse before touching any store state.
         let dir_lock = Self::acquire_dir_lock(db_root)?;
@@ -344,6 +346,7 @@ impl Db {
             root: db_root.to_path_buf(),
             _dir_lock: dir_lock,
             projections: Default::default(),
+            commit_gate: Default::default(),
             grave_writes: Default::default(),
             seq:  AtomicU64::new(0),
             head: RwLock::new(String::new()),
@@ -785,6 +788,7 @@ impl Db {
         valid_from: Option<String>,
         valid_to:   Option<String>,
     ) -> Result<Node> {
+        let _publication = self.commit_gate.read();
         let seq  = self.seq.fetch_add(1, Ordering::SeqCst);
         let prev = self.id_index.get(coll, id);
 
@@ -1256,6 +1260,7 @@ impl Db {
             self.ensure_collection(coll)?;
         }
 
+        let _publication = self.commit_gate.read();
         let n = ops.len() as u64;
 
         // Pre-allocate N consecutive seq numbers — preserves ordering under concurrency
@@ -1475,24 +1480,25 @@ impl Db {
     /// — anything about to take a destructive or externally-visible action on
     /// the strength of a persisted record — should use this, not [`flush_all`].
     ///
-    /// Every stage is attempted even if an earlier one fails (a MANIFEST flush
-    /// is still worth doing when one index leaf failed), and the first error is
-    /// returned. Failed id-index entries stay in the WAL for retry.
+    /// A successful return covers all preceding writes. Object bytes and
+    /// graph markers precede graveyard and live pointers. The MANIFEST is last.
+    /// Failed prerequisites remain retryable and cannot advance the MANIFEST.
     pub fn try_flush_all(&self) -> Result<()> {
-        let index_result = self.id_index.try_flush_write_buf()
-            // The graveyard is as durable as the live index: a tombstone
-            // pointer lost to a crash would take a document's history back out
-            // of reach, which is the bug this index exists to prevent.
-            .and(self.del_index.try_flush_write_buf());
-        // v3: fsync the active segment (no-op for loose/in-memory stores).
-        // One durability point per batch instead of one fsync per object.
-        let sync_result = self.objects.sync();
-        let manifest_result = self.try_flush_manifest();
-
-        index_result.map_err(|e| anyhow::anyhow!("id-index WAL flush failed: {}", e))?;
-        sync_result.map_err(|e| anyhow::anyhow!("object segment sync failed: {}", e))?;
-        manifest_result.map_err(|e| anyhow::anyhow!("MANIFEST flush failed: {}", e))?;
-        Ok(())
+        if self.root == Path::new(":memory:") { return Ok(()); }
+        let _barrier = self.commit_gate.write();
+        crate::durability::run(|| -> Result<()> {
+            #[cfg(not(target_arch = "wasm32"))]
+            let (objects, graph) = rayon::join(|| self.objects.sync(), || self.graph.sync());
+            #[cfg(target_arch = "wasm32")]
+            let (objects, graph) = (self.objects.sync(), self.graph.sync());
+            objects.context("object sync failed")?;
+            graph.context("graph sync failed")?;
+            self.del_index.try_flush_write_buf().context("graveyard WAL flush failed")?;
+            self.id_index.try_flush_write_buf().context("id-index WAL flush failed")?;
+            self.write_manifest().context("MANIFEST flush failed")?;
+            self.manifest_dirty.store(false, Ordering::Release);
+            Ok(())
+        })
     }
 
     /// Flush both the id-index WAL and MANIFEST. Used on graceful shutdown.
@@ -1595,11 +1601,9 @@ impl Db {
 
     /// Flush MANIFEST to disk if dirty. No-op for in-memory databases.
     pub fn flush_manifest_if_dirty(&self) {
-        if self.root == std::path::PathBuf::from(":memory:") { return; }
-        if self.manifest_dirty.compare_exchange(
-            true, false, Ordering::AcqRel, Ordering::Relaxed
-        ).is_ok() {
-            self.flush_manifest();
+        if self.manifest_dirty.load(Ordering::Acquire) || self.id_index.has_pending_writes()
+            || self.del_index.has_pending_writes() {
+            self.flush_all();
         }
     }
 
@@ -1611,6 +1615,10 @@ impl Db {
     /// disk, the first symptom that persistence is failing. Callers deserve
     /// to know.
     pub fn try_flush_manifest(&self) -> std::io::Result<()> {
+        self.try_flush_all().map_err(std::io::Error::other)
+    }
+
+    fn write_manifest(&self) -> std::io::Result<()> {
         if self.root == std::path::PathBuf::from(":memory:") { return Ok(()); }
         // One flusher at a time — the tmp path below is a single fixed
         // file, and concurrent flushers rename it out from under each
@@ -1636,25 +1644,13 @@ impl Db {
         // (invalid head -> cold scan) catches that, but a full rescan is
         // exactly the cost MANIFEST exists to avoid. One fsync per flush,
         // and flushes are already off the hot write path (ticker-driven).
-        let wrote = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(json.as_bytes())?;
-            f.sync_all()
-        })();
+        let wrote = crate::durability::write_and_sync(&tmp, json.as_bytes());
         if let Err(e) = wrote {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
         fs::rename(&tmp, &path)?;
-        // Make the rename itself durable (directory entry). Unix-only;
-        // on Windows directory handles don't support this and the
-        // rename is already journaled by NTFS.
-        #[cfg(unix)]
-        if let Ok(dir) = fs::File::open(&self.root) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        crate::durability::sync_directory(&self.root)
     }
 
     /// Atomically persist current seq+head to MANIFEST. No-op for in-memory databases.
@@ -1735,24 +1731,7 @@ impl Db {
                     Some(db) => db,
                     None => break,
                 };
-                // Flush id-index WAL to disk (parallel Rayon writes)
-                db.id_index.flush_write_buf();
-                db.del_index.flush_write_buf();
-                // Segment bytes must be durable BEFORE a MANIFEST that
-                // references them: otherwise power loss can leave MANIFEST
-                // pointing at a tip whose object bytes were still in the page
-                // cache — the torn tail is truncated on reopen and the warm
-                // boot resolves a tip that no longer exists, with the seq
-                // counter ahead of durable data. Order: sync segments, then
-                // MANIFEST. Gated on the dirty flag so an idle database pays
-                // no per-tick fsync. (flush_all already used this order; the
-                // ticker now matches it.)
-                if db.manifest_dirty.load(Ordering::Acquire) {
-                    if let Err(e) = db.objects.sync() {
-                        eprintln!("nedb: segment sync failed: {}", e);
-                    }
-                    db.flush_manifest_if_dirty();
-                }
+                db.flush_manifest_if_dirty();
             }
         });
     }
@@ -1765,6 +1744,7 @@ impl Db {
     /// Delete a document — writes a tombstone node and removes the id from the index.
     /// The object history is preserved in the DAG; only the live id pointer is cleared.
     pub fn delete(&self, coll: &str, id: &str) -> Result<bool> {
+        let _publication = self.commit_gate.read();
         crate::namespace::validate_writable(coll)?;
         // Each tombstone extends the previously published graveyard head.
         // Concurrent deletes for a key must agree on that publication order.
