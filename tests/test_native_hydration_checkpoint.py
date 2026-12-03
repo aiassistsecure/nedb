@@ -185,7 +185,7 @@ class NativeHydrationCheckpointTests(unittest.TestCase):
             assert db.verify()
         """)
 
-    def test_warm_open_replaces_same_head_checkpoint_in_place(self):
+    def test_warm_open_reads_a_same_head_checkpoint(self):
         self.run_process("""
             put("unchanged", 42)
             db.flush()
@@ -193,20 +193,17 @@ class NativeHydrationCheckpointTests(unittest.TestCase):
         self.run_process("""
             assert sql_values() == [42]
             wait_for_checkpoint(values={"unchanged": 42})
+            (root / "stamp.json").write_text(json.dumps([db.seq(), db.head()]))
         """)
-        # Age only the file metadata. Comparing nanoseconds from the same
-        # timestamp tick could miss a replacement on a coarse filesystem.
-        os.utime(self.checkpoint, (1_234_567_890, 1_234_567_890))
-        previous = self.checkpoint.stat().st_mtime_ns
 
-        self.run_process(f"""
-            before = (db.seq(), db.head())
+        self.run_process("""
+            before = json.loads((root / "stamp.json").read_text())
             assert sql_values() == [42]
-            wait_for_checkpoint({previous}, values={{"unchanged": 42}})
-            assert (db.seq(), db.head()) == before
+            assert [db.seq(), db.head()] == before
             assert db.verify()
         """)
-        self.assertNotEqual(self.checkpoint.stat().st_mtime_ns, previous)
+        # The engine's synchronous warm-hydration test asserts reuse after
+        # canonical verification. This worker can exit before hydration ends.
         self.assertEqual(list(self.checkpoint.parent.iterdir()), [self.checkpoint])
 
     def test_explicit_checkpoint_is_queued_and_replaces_the_current_file(self):
