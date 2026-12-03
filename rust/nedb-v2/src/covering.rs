@@ -16,7 +16,9 @@ use rayon::prelude::*;
 use crate::rayon_compat::prelude::*;
 
 const MAX_TABLES: usize = 4;
-const MAX_BYTES: usize = 4 << 20;
+// Share the same total resident allowance across uneven fact and dimension
+// relations. A large fact table can use space left idle by small dimensions.
+const MAX_BYTES: usize = 16 << 20;
 const JOURNAL_EVENTS: usize = 256;
 
 #[derive(Default)]
@@ -201,7 +203,7 @@ impl Table {
         }
     }
 
-    fn refresh(&mut self, db: &Db) -> Option<()> {
+    fn refresh(&mut self, db: &Db, allowance: usize) -> Option<()> {
         if self.disabled { return None; }
         let stamp = self.current();
         if self.stamp == Some(stamp) { return Some(()); }
@@ -235,7 +237,12 @@ impl Table {
         }
         for id in heads.keys() { self.remove_row(id); }
         let heads: Vec<_> = heads.into_iter().filter(|(_, (l, d))| l.is_some() || d.is_some()).collect();
-        let budget = AtomicUsize::new(MAX_BYTES.checked_sub(self.bytes)?);
+        let available = allowance.checked_sub(self.bytes)?;
+        let minimum: usize = heads.iter().map(|(id, (live, _))| {
+            224 + id.len() + if live.is_some() { 128 + 64 * self.fields.len() } else { 0 }
+        }).sum();
+        if minimum > available { return self.decline(); }
+        let budget = AtomicUsize::new(available);
         let load = |(id, (live, grave)): &(String, Heads)| {
             load_row(db, &self.coll, id, live.clone(), grave.clone(), &self.fields, &budget)
         };
@@ -257,13 +264,13 @@ impl Table {
                     let ids = self.by_value.entry(term.to_owned()).or_default();
                     if ids.insert(id.clone()) {
                         posting_bytes += 160 + term.len() + id.len();
-                        if self.bytes + row.bytes + posting_bytes > MAX_BYTES { return self.decline(); }
+                        if self.bytes + row.bytes + posting_bytes > allowance { return self.decline(); }
                     }
                 }
             }
             row.bytes += posting_bytes;
             self.bytes += row.bytes;
-            if self.bytes > MAX_BYTES { return self.decline(); }
+            if self.bytes > allowance { return self.decline(); }
             self.rows.insert(id, row);
         }
         if self.current() != stamp { return None; }
@@ -301,7 +308,9 @@ impl Projections {
                 tables.len() - 1
             }
         };
-        tables[i].refresh(db)
+        let occupied: usize = tables.iter().enumerate().filter(|(j, _)| *j != i)
+            .map(|(_, table)| table.bytes).sum();
+        tables[i].refresh(db, MAX_BYTES.checked_sub(occupied)?)
     }
 }
 

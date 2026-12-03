@@ -125,3 +125,24 @@ fn parallel_build_preserves_order_and_all_version_cutoffs() {
         assert!(db.verify().1.is_empty());
     }
 }
+
+#[test]
+fn large_fact_relations_share_one_bounded_allowance() {
+    let db = Arc::new(Db::in_memory());
+    put(&db, "rooms", "r", json!({"area":"a"}));
+    let long_state = "z".repeat(5_000);
+    for table in ["tickets", "other_tickets"] {
+        for i in 0..1_024 {
+            let state = if i == 0 { "open" } else { &long_state };
+            put(&db, table, &format!("f{i}"), json!({"state":state,"room":"r","fee":1}));
+        }
+    }
+    let cutoff = db.seq.load(Ordering::Acquire) - 1;
+    let first = query(cutoff, "", "SUM(t.fee)");
+    let second = first.replace("FROM tickets ", "FROM other_tickets ");
+    for (sql, covered) in [(&first, true), (&second, false), (&first, true)] {
+        assert_eq!(parity(&db, sql), vec![json!({"district":"a", "amount":1})]);
+        let explanation = format!("{:?}", rows(&db, &format!("EXPLAIN {sql}")));
+        assert_eq!(explanation.contains("Covering group aggregate"), covered);
+    }
+}
