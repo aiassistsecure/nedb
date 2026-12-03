@@ -45,6 +45,7 @@ use crate::wallclock::WallClock;
 
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 1 — the lexer
@@ -2056,7 +2057,7 @@ fn cmp_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 }
 
 /// The text a user sees for a value — not its JSON encoding.
-fn as_text(v: &Value) -> String {
+pub(crate) fn as_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
@@ -2848,11 +2849,11 @@ fn aggregate(
 
     // The aggregate's own ORDER BY. Keys are precomputed so the comparator
     // cannot fail halfway through and leave a half-sorted group behind.
-    let ordered: Vec<JoinedRow> = if order_by.is_empty() {
-        rows.to_vec()
+    let ordered = if order_by.is_empty() {
+        None
     } else {
-        let mut keyed: Vec<(Vec<Value>, JoinedRow)> = Vec::with_capacity(rows.len());
-        for r in rows {
+        let mut keyed = Vec::with_capacity(rows.len());
+        for (index, r) in rows.iter().enumerate() {
             let b = bind(r, ctx);
             let mut key = vec![];
             for ob in order_by {
@@ -2868,12 +2869,11 @@ fn aggregate(
                     (None, None) => key.push(Value::Null),
                 }
             }
-            keyed.push((key, r.clone()));
+            keyed.push((key, index));
         }
         keyed.sort_by(|a, b| sort_keys(&a.0, &b.0, order_by));
-        keyed.into_iter().map(|(_, r)| r).collect()
+        Some(keyed)
     };
-    let rows: &[JoinedRow] = &ordered;
 
     // `count(*)` and a bare `count()` count rows; everything else evaluates
     // its first argument per row and skips NULLs, as SQL aggregates do.
@@ -2883,39 +2883,51 @@ fn aggregate(
     let Some(target) = args.first() else {
         bail!("{}() needs an argument", name);
     };
-    let mut vals: Vec<Value> = Vec::with_capacity(rows.len());
-    let mut all_vals: Vec<Value> = Vec::with_capacity(rows.len());
-    for r in rows {
-        let v = eval(target, &bind(r, ctx))?;
-        if !v.is_null() {
-            vals.push(v.clone());
+    let mut seen = HashSet::new();
+    let values = (0..rows.len()).map(|i| {
+        let index = ordered.as_ref().map_or(i, |keys| keys[i].1);
+        eval(target, &bind(&rows[index], ctx))
+    }).filter_map(|result| match result {
+        Ok(value) => {
+            if value.is_null() && lname != "array_agg" {
+                return None;
+            }
+            // Keep the existing representation-sensitive DISTINCT semantics
+            // and preserve the first occurrence, including in ordered arrays.
+            if distinct && !seen.insert(format!("{value:?}")) {
+                return None;
+            }
+            Some(Ok(value))
         }
-        all_vals.push(v);
+        Err(err) => Some(Err(err)),
+    });
+
+    if lname == "count" {
+        let mut count = 0usize;
+        for value in values {
+            value?;
+            count += 1;
+        }
+        return Ok(from_f64(count as f64));
     }
-    if distinct {
-        let mut seen: Vec<String> = vec![];
-        vals.retain(|v| {
-            let k = format!("{:?}", v);
-            if seen.contains(&k) { false } else { seen.push(k); true }
-        });
-        let mut seen2: Vec<String> = vec![];
-        all_vals.retain(|v| {
-            let k = format!("{:?}", v);
-            if seen2.contains(&k) { false } else { seen2.push(k); true }
-        });
-    }
-    Ok(match lname.as_str() {
-        "count" => from_f64(vals.len() as f64),
-        "sum" | "avg" => {
-            let nums: Vec<f64> = vals.iter().filter_map(num).collect();
-            if nums.is_empty() {
-                Value::Null
-            } else if lname == "sum" {
-                from_f64(nums.iter().sum())
-            } else {
-                from_f64(nums.iter().sum::<f64>() / nums.len() as f64)
+    if matches!(lname.as_str(), "sum" | "avg") {
+        let mut count = 0usize;
+        let mut sum = -0.0;
+        for value in values {
+            if let Some(number) = num(&value?) {
+                sum += number;
+                count += 1;
             }
         }
+        return Ok(match count {
+            0 => Value::Null,
+            _ if lname == "avg" => from_f64(sum / count as f64),
+            _ => from_f64(sum),
+        });
+    }
+
+    let vals = values.collect::<Result<Vec<_>>>()?;
+    Ok(match lname.as_str() {
         "min" | "max" => {
             let mut best: Option<Value> = None;
             for v in vals {
@@ -2948,7 +2960,7 @@ fn aggregate(
         }
         // array_agg keeps NULLs, as Postgres does.
         "array_agg" => {
-            if all_vals.is_empty() { Value::Null } else { Value::Array(all_vals) }
+            if vals.is_empty() { Value::Null } else { Value::Array(vals) }
         }
         "bool_and" | "every" => {
             if vals.is_empty() {
@@ -3724,23 +3736,29 @@ fn execute_inner<'a>(
         // change between runs of the same query on the same data.
         let mut groups: Vec<(Vec<Value>, Vec<JoinedRow>)> = vec![];
         if grouping {
+            // Hashing identifies candidate groups. Mixed-type SQL equality is
+            // non-transitive, so confirm against representatives in insertion
+            // order and keep the same first match as a full group scan.
+            let mut buckets: HashMap<Vec<Option<sqljoin::HKey>>, Vec<usize>> = HashMap::new();
             for r in rows {
                 let b = bind(&r, ctx);
                 let mut key = Vec::with_capacity(sel.group_by.len());
                 for g in &sel.group_by {
                     key.push(eval(g, &b)?);
                 }
-                match groups.iter_mut().find(|(k, _)| {
-                    k.len() == key.len()
-                        && k.iter().zip(&key).all(|(a, b)| {
-                            // NULLs group TOGETHER, which is what GROUP BY
-                            // does even though `NULL = NULL` is UNKNOWN.
-                            (a.is_null() && b.is_null())
-                                || matches!(cmp_values(a, b), Some(std::cmp::Ordering::Equal))
-                        })
-                }) {
-                    Some((_, bucket)) => bucket.push(r),
-                    None => groups.push((key, vec![r])),
+                let bucket = buckets.entry(key.iter().map(sqljoin::hkey).collect()).or_default();
+                let existing = bucket.iter().copied().find(|&i| {
+                    groups[i].0.iter().zip(&key).all(|(a, b)| {
+                        // NULLs share a group even though NULL = NULL is UNKNOWN.
+                        (a.is_null() && b.is_null())
+                            || matches!(cmp_values(a, b), Some(std::cmp::Ordering::Equal))
+                    })
+                });
+                if let Some(i) = existing {
+                    groups[i].1.push(r);
+                } else {
+                    bucket.push(groups.len());
+                    groups.push((key, vec![r]));
                 }
             }
         } else {
