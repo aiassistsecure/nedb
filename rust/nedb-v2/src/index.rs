@@ -597,7 +597,7 @@ impl IdIndex {
 
     // A covering scan must distinguish an unreadable pointer from an absent row.
     // Serialize the inventory with WAL drains. Journal stamps cover foreground writes.
-    pub(crate) fn cover_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
+    pub(crate) fn published_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
         let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.read_cover_pointer(coll, id)
     }

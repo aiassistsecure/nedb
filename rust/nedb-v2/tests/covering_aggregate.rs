@@ -41,8 +41,11 @@ fn grouped_projection_tracks_both_inputs_at_independent_cutoffs_and_reopens() {
     let recreated = put(&db, "tickets","b",json!({"state":"open","room":"r1","fee":3}));
     db.delete("rooms","r1").unwrap();
     let restored = put(&db, "rooms","r1",json!({"area":"west"}));
+    db.delete("tickets","b").unwrap();
+    let second_gap = db.seq.load(Ordering::Acquire)-1;
+    put(&db,"tickets","b",json!({"state":"open","room":"r1","fee":8}));
     let check = |db: &Arc<Db>| {
-        for seq in [first,next,deleted,recreated,restored] {
+        for seq in [first,next,deleted,recreated,restored,second_gap] {
             for aggregate in ["SUM(t.fee)","AVG(t.fee)","COUNT(*)"] {
                 parity(db, &query(seq,"",aggregate));
                 parity(db, &query(seq,&format!("AS OF {dims}"),aggregate));
@@ -50,6 +53,8 @@ fn grouped_projection_tracks_both_inputs_at_independent_cutoffs_and_reopens() {
         }
         assert_eq!(parity(db, &query(deleted,"","COUNT(*)"))[1]["amount"],1);
         assert_eq!(parity(db, &query(recreated,"","COUNT(*)"))[1]["amount"],2);
+        assert_eq!(parity(db,&query(first,"","SUM(t.fee)"))[1]["amount"],12.5);
+        assert_eq!(parity(db,&query(second_gap,"","SUM(t.fee)"))[1]["amount"],2);
         assert!(db.verify().1.is_empty());
     };
     check(&db);

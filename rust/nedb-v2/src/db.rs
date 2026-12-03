@@ -122,6 +122,7 @@ pub struct ScanStatus {
 
 pub struct Db {
     pub(crate) projections: crate::covering::Projections,
+    grave_writes: [parking_lot::Mutex<()>; 32],
     pub objects:        ObjectStore,
     pub id_index:       IdIndex,
     /// Parsed live objects by their immutable content hashes. History and
@@ -236,6 +237,7 @@ impl Db {
             root:           std::path::PathBuf::from(":memory:"),
             _dir_lock:      None,
             projections: Default::default(),
+            grave_writes: Default::default(),
             seq:            AtomicU64::new(0),
             head:           RwLock::new(String::new()),
             tip_hash:       RwLock::new((0, String::new())),
@@ -342,6 +344,7 @@ impl Db {
             root: db_root.to_path_buf(),
             _dir_lock: dir_lock,
             projections: Default::default(),
+            grave_writes: Default::default(),
             seq:  AtomicU64::new(0),
             head: RwLock::new(String::new()),
             tip_hash: RwLock::new((0, String::new())),
@@ -1763,16 +1766,29 @@ impl Db {
     /// The object history is preserved in the DAG; only the live id pointer is cleared.
     pub fn delete(&self, coll: &str, id: &str) -> Result<bool> {
         crate::namespace::validate_writable(coll)?;
+        // Each tombstone extends the previously published graveyard head.
+        // Concurrent deletes for a key must agree on that publication order.
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (coll, id).hash(&mut hasher);
+        let _guard = self.grave_writes[hasher.finish() as usize % self.grave_writes.len()].lock();
         let prev = match self.id_index.get(coll, id) {
             None => return Ok(false),   // already gone
             Some(h) => h,
         };
+        let mut data = serde_json::json!({"_deleted": id, "_prev": prev});
+        if let Some(prior) = self.del_index.published_pointer(coll, id)? {
+            let tomb = self.objects.read(&prior)?;
+            anyhow::ensure!(tomb.coll == coll && tomb.data["_deleted"].as_str() == Some(id),
+                            "graveyard pointer does not identify this document");
+            data["_previous_tombstone"] = Value::String(prior);
+        }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let mut tombstone = Node {
             id:         format!("_del_{}", id),
             coll:       coll.to_string(),
             seq,
-            data:       serde_json::json!({"_deleted": id, "_prev": prev}),
+            data,
             prev:       Some(prev.clone()),
             caused_by:  vec![],
             ts:         now(),
@@ -1866,15 +1882,22 @@ impl Db {
             // cannot reach a sequence from before the delete — but the
             // graveyard still can.
         }
-        let tomb_hash = self.del_index.get(coll, id)?;
-        let tomb = self.objects.read(&tomb_hash).ok()?;
-        // As of the tombstone's own sequence the document is deleted. Returning
-        // the tombstone node itself would surface `{_deleted, _prev}` as if it
-        // were the document.
-        if tomb.seq <= target_seq {
-            return None;
+        let mut hash = self.del_index.get(coll, id)?;
+        let mut newer = None;
+        loop {
+            let tomb = self.objects.read(&hash).ok()?;
+            if tomb.seq <= target_seq || newer.is_some_and(|seq| tomb.seq >= seq)
+                || tomb.coll != coll || tomb.data.get("_deleted")?.as_str()? != id {
+                return None;
+            }
+            if let Some(node) = self.walk_back_to(tomb.prev.as_deref()?, target_seq) {
+                return Some(node);
+            }
+            // Older stores have no prior-publication link. Searching all
+            // immutable objects here would also find never-published writes.
+            hash = tomb.data.get("_previous_tombstone")?.as_str()?.to_owned();
+            newer = Some(tomb.seq);
         }
-        self.walk_back_to(tomb.prev.as_deref()?, target_seq)
     }
 
     /// Walk `prev` links back from `hash` to the newest version at or before

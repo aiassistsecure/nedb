@@ -73,18 +73,23 @@ struct Version {
 #[derive(Default)]
 struct Row {
     live: Vec<Version>,
-    grave: Vec<Version>,
-    deleted_at: Option<u64>,
+    // Each closed era ends at its tombstone sequence (exclusive).
+    grave: Vec<(u64, Vec<Version>)>,
     bytes: usize,
 }
 
 impl Row {
+    fn versions(&self) -> impl Iterator<Item = &Version> {
+        self.live.iter().chain(self.grave.iter().flat_map(|(_, era)| era))
+    }
+
     fn at(&self, seq: Option<u64>) -> Option<&[Value]> {
         let Some(seq) = seq else { return self.live.last().map(|v| v.cells.as_ref()); };
         let newest = |chain: &[Version]| chain.partition_point(|v| v.seq <= seq).checked_sub(1);
         if let Some(i) = newest(&self.live) { return Some(&self.live[i].cells); }
-        if seq < self.deleted_at? { return Some(&self.grave[newest(&self.grave)?].cells); }
-        None
+        let i = self.grave.partition_point(|(end, _)| *end <= seq);
+        let (_, era) = self.grave.get(i)?;
+        Some(&era[newest(era)?].cells)
     }
 }
 
@@ -148,7 +153,7 @@ impl Table {
         if let Some(row) = self.rows.remove(id) {
             self.bytes -= row.bytes;
             if let Some(i) = self.filter_column {
-                for version in row.live.iter().chain(&row.grave) {
+                for version in row.versions() {
                     if let Some(term) = version.cells[i].as_str() {
                         if let Some(ids) = self.by_value.get_mut(term) {
                             ids.remove(id);
@@ -175,8 +180,8 @@ impl Table {
             for id in live.into_iter().chain(grave).collect::<BTreeSet<_>>() {
                 // Read both authoritative pointers. A delete changes both
                 // indexes and recreating an ID may start a separate live era.
-                let pair = (db.id_index.cover_pointer(&self.coll, &id).ok()?,
-                            db.del_index.cover_pointer(&self.coll, &id).ok()?);
+                let pair = (db.id_index.published_pointer(&self.coll, &id).ok()?,
+                            db.del_index.published_pointer(&self.coll, &id).ok()?);
                 heads.insert(id, pair);
             }
         } else {
@@ -200,28 +205,39 @@ impl Table {
             let read = || {
                 let live = load(live, &mut bytes)?;
                 let mut grave = Vec::new();
-                let mut deleted_at = None;
-                if let Some(hash) = deleted {
+                let mut prior = deleted;
+                let mut newer = None;
+                while let Some(hash) = prior {
                     let tomb = db.objects.read(&hash).ok()?;
-                    if tomb.coll != self.coll || tomb.data.get("_deleted")?.as_str()? != id { return None; }
-                    deleted_at = Some(tomb.seq);
-                    grave = load(tomb.prev, &mut bytes)?;
+                    if tomb.coll != self.coll || tomb.data.get("_deleted")?.as_str()? != id
+                        || newer.is_some_and(|n| n <= tomb.seq) { return None; }
+                    newer = Some(tomb.seq);
+                    prior = match tomb.data.get("_previous_tombstone") {
+                        Some(value) => Some(value.as_str()?.to_owned()),
+                        None => None,
+                    };
+                    bytes += 96;
+                    if bytes > MAX_BYTES { return None; }
+                    grave.push((tomb.seq, load(tomb.prev, &mut bytes)?));
                 }
-                Some(Row { live, grave, deleted_at, bytes })
+                grave.reverse();
+                Some(Row { live, grave, bytes })
             };
             let Some(mut row) = read() else { return self.decline() };
+            let mut posting_bytes = 0;
             if let Some(i) = self.filter_column {
-                for version in row.live.iter().chain(&row.grave) {
+                for version in row.versions() {
                     let cell = &version.cells[i];
                     if cell.is_null() { continue; }
                     let Some(term) = cell.as_str() else { return self.decline() };
                     let ids = self.by_value.entry(term.to_owned()).or_default();
                     if ids.insert(id.clone()) {
-                        row.bytes += 160 + term.len() + id.len();
-                        if self.bytes + row.bytes > MAX_BYTES { return self.decline(); }
+                        posting_bytes += 160 + term.len() + id.len();
+                        if self.bytes + row.bytes + posting_bytes > MAX_BYTES { return self.decline(); }
                     }
                 }
             }
+            row.bytes += posting_bytes;
             self.bytes += row.bytes;
             if self.bytes > MAX_BYTES { return self.decline(); }
             self.rows.insert(id, row);
