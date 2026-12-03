@@ -16,14 +16,14 @@ The probe prints the SHA-256 of both extensions and exits `2` with INVALID when 
 
 ## Validation scope
 
-| Check | Prototype based on `5e05c0d` | Covered layouts |
+| Check | Integrated native build | Covered layouts |
 |---|---|---|
 | Upgrade and exact API, query, and hash parity | PASS | Loose and encrypted packed |
 | Reopen after durable flush and abrupt process exit | PASS | Loose and encrypted packed |
 | Baseline executable reads candidate data and checkpoints | PASS | Loose and encrypted packed |
 | Torn checkpoint falls back to canonical data | PASS | Loose and encrypted packed |
 
-The preliminary result covers the initial temporal index prototype. Rerun with the integrated release candidate before promotion. This probe tests native embedded process recovery after a completed flush. Power-loss durability, interrupted flush, old releases before `5e05c0d`, portal mode, and Python AOF replay require separate evidence. The production OpenSalon store is outside the fixture and probe scope.
+The integrated native extension tested has SHA-256 `bfeb93529c3ec2207ea20e77688e25f8e6c66944527260de9100f3c03dd36c01`. The prior `5e05c0d` extension has SHA-256 `4edd49c54f1e5d40eacf8ee7eb3dd7b2ba2c2f3fb5d1ca554d9c23ec9bd5e965`. All eight check and layout combinations passed on both the initial prototype and the integrated build. This probe tests native embedded process recovery after a completed flush. Power-loss durability, interrupted flush, old releases before `5e05c0d`, portal mode, and Python AOF replay require separate evidence. The production OpenSalon store is outside the fixture and probe scope.
 
 ## Upgrade and rollback procedure
 
