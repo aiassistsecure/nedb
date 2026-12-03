@@ -35,7 +35,7 @@ fn store_with_doc() -> tempfile::TempDir {
 fn run(args: &[&str]) -> Output {
     // When the first arg is a store path that exists, wait for it to be
     // openable before the real spawn.
-    if let Some(path) = args.iter().find(|a| !a.starts_with('-')) {
+    if let Some(path) = args.get(1) {
         if std::path::Path::new(path).exists() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
@@ -78,7 +78,7 @@ fn head_prints_a_nonempty_merkle_head() {
 fn status_reports_scan_state() {
     let dir = store_with_doc();
     let o = run(&["status", dir.path().to_str().unwrap()]);
-    assert!(o.status.success());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(stdout(&o).contains("scan_complete"), "status is a JSON readiness snapshot");
 }
 
@@ -86,7 +86,7 @@ fn status_reports_scan_state() {
 fn get_returns_the_document() {
     let dir = store_with_doc();
     let o = run(&["get", dir.path().to_str().unwrap(), "users", "alice"]);
-    assert!(o.status.success());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = stdout(&o);
     assert!(out.contains("alice"), "the id should be present");
     assert!(out.contains("Ann"), "the document body should be present");
@@ -103,7 +103,7 @@ fn get_missing_exits_nonzero() {
 fn verify_reports_clean() {
     let dir = store_with_doc();
     let o = run(&["verify", dir.path().to_str().unwrap()]);
-    assert!(o.status.success());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(stdout(&o).contains("verified"), "verify prints a clean report");
 }
 
@@ -111,7 +111,7 @@ fn verify_reports_clean() {
 fn export_dumps_ndjson() {
     let dir = store_with_doc();
     let o = run(&["export", dir.path().to_str().unwrap(), "users"]);
-    assert!(o.status.success());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(stdout(&o).contains("Ann"), "export includes the live document");
 }
 
@@ -119,7 +119,7 @@ fn export_dumps_ndjson() {
 fn flush_succeeds() {
     let dir = store_with_doc();
     let o = run(&["flush", dir.path().to_str().unwrap()]);
-    assert!(o.status.success());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
 #[test]
