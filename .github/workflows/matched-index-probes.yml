@@ -1,0 +1,47 @@
+name: Matched historical and join benchmark
+on:
+  push:
+    branches: [measure/matched-index-probes]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 37e2f26e0f9d25c6fc6eeb8b2a028408fc590d50
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Build both release wheels
+        run: |
+          set -eu
+          pip install maturin
+          for revision in tag candidate; do
+            if [ "$revision" = tag ]; then git checkout 5a4fc4ddc17819f561f4e92c626b1c14ae58eb8c; else git checkout 37e2f26e0f9d25c6fc6eeb8b2a028408fc590d50; fi
+            bash scripts/stage_maturin.sh
+            maturin build --release --manifest-path rust/crates/nedb-py/Cargo.toml --out "$RUNNER_TEMP/$revision"
+            python -m venv "$RUNNER_TEMP/$revision/env"
+            "$RUNNER_TEMP/$revision/env/bin/pip" install "$RUNNER_TEMP/$revision/"*.whl
+            "$RUNNER_TEMP/$revision/env/bin/python" -c "import nedb; assert nedb.__has_native__"
+          done
+      - name: Run tag, candidate, candidate, tag on fresh stores
+        run: |
+          set -eu
+          mkdir -p paired
+          i=0
+          for revision in tag candidate candidate tag; do
+            i=$((i + 1))
+            "$RUNNER_TEMP/$revision/env/bin/python" bench/compare.py --engines nedb --require nedb --orders 5000 --ops 400 --json "paired/$i-$revision.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matched-index-probes
+          path: paired/*.json
