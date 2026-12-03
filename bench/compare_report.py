@@ -64,7 +64,8 @@ def cell(r: Dict[str, Any], phase: str) -> str:
         return "—"
     s = rate(p["ops_per_s"])
     if "p99_us" in p:
-        s += f"<br><sub>p50 {lat(p['p50_us'])} · p99 {lat(p['p99_us'])}</sub>"
+        p95 = f" · p95 {lat(p['p95_us'])}" if "p95_us" in p else ""
+        s += f"<br><sub>p50 {lat(p['p50_us'])}{p95} · p99 {lat(p['p99_us'])}</sub>"
     return s
 
 

@@ -171,11 +171,13 @@ def _pct(xs: List[float], p: float) -> float:
     return xs[k]
 
 
-def timed_ops(fn: Callable[[Any], Any], keys: List[Any], check: Callable[[Any, Any], None]) -> Dict[str, float]:
+def timed_ops(fn: Callable[[Any], Any], keys: List[Any],
+              check: Callable[[Any, Any], None], warmup: bool = True) -> Dict[str, Any]:
     """Run fn(key) per key; per-op latency; check(key, answer) against the oracle."""
     # warm-up: the first 5 keys, untimed, answers still checked
-    for k in keys[:5]:
-        check(k, fn(k))
+    if warmup:
+        for k in keys[:5]:
+            check(k, fn(k))
     lat: List[float] = []
     t0 = time.perf_counter()
     for k in keys:
@@ -189,7 +191,9 @@ def timed_ops(fn: Callable[[Any], Any], keys: List[Any], check: Callable[[Any, A
         "seconds": total,
         "ops_per_s": len(keys) / total if total else 0.0,
         "p50_us": _pct(lat, 50) * 1e6,
+        "p95_us": _pct(lat, 95) * 1e6,
         "p99_us": _pct(lat, 99) * 1e6,
+        "latencies_us": [t * 1e6 for t in lat],
     }
 
 
@@ -964,8 +968,10 @@ def expect(label, want):
     return check
 
 
-def run_engine(a: Adapter, profile: str, ds: Dataset, plan: Plan, batch: int) -> Dict[str, Any]:
-    res: Dict[str, Any] = {"phases": {}}
+def run_engine(a: Adapter, profile: str, ds: Dataset, plan: Plan, batch: int,
+               legacy_refund_warmup: bool = False, res: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if res is None:
+        res = {"phases": {}}
     a.setup(profile)
     try:
         res["version"] = a.version()
@@ -990,7 +996,8 @@ def run_engine(a: Adapter, profile: str, ds: Dataset, plan: Plan, batch: int) ->
                                           expect("revenue_by_city", plan.expected_before))
 
         m = a.mark()
-        ph["refund_with_history"] = timed_ops(a.refund_with_history, plan.refund, lambda k, g: None)
+        ph["refund_with_history"] = timed_ops(
+            a.refund_with_history, plan.refund, lambda k, g: None, warmup=legacy_refund_warmup)
         # the writes happened — the current state must reflect every one of them
         for oid in plan.refund[:50]:
             expect("post-refund point_read", "refunded")(oid, a.point_read(oid))
@@ -1047,6 +1054,8 @@ def main(argv=None) -> int:
     ap.add_argument("--engines", default=",".join(ENGINES))
     ap.add_argument("--profiles", default=",".join(PROFILES))
     ap.add_argument("--require", default="", help="comma list of engines that must run (CI sets all)")
+    ap.add_argument("--legacy-refund-warmup", action="store_true",
+                    help="repeat the historical instrument’s untimed write warmup for matched comparison")
     ap.add_argument("--json")
     ap.add_argument("--markdown")
     args = ap.parse_args(argv)
@@ -1061,11 +1070,10 @@ def main(argv=None) -> int:
 
     adapters, skipped = build_adapters(engines)
     required = [e for e in args.require.split(",") if e]
-    missing = [e for e in required if e in skipped]
-    if missing:
-        for e in missing:
-            print(f"[bench] REQUIRED engine unavailable: {e}: {skipped[e]}", file=sys.stderr)
-        return 2
+    missing = [e for e in required if e not in adapters]
+    for e in missing:
+        print(f"[bench] REQUIRED engine unavailable: {e}: {skipped.get(e, 'not selected')}",
+              file=sys.stderr)
 
     out: Dict[str, Any] = {
         "meta": {
@@ -1078,6 +1086,7 @@ def main(argv=None) -> int:
             "rows": {"customers": len(ds.customers), "products": len(ds.products),
                      "orders": len(ds.orders), "order_items": len(ds.items)},
             "refund_wave": len(plan.refund),
+            "legacy_refund_warmup": args.legacy_refund_warmup,
         },
         "engines": {e: {"label": ENGINE_LABEL[e], "transport": TRANSPORT[e]} for e in engines},
         "skipped": skipped,
@@ -1099,15 +1108,17 @@ def main(argv=None) -> int:
                 print(f"[bench] {profile:8s} {name:9s} N/A — {why}", flush=True)
                 continue
             print(f"[bench] {profile:8s} {name:9s} running…", flush=True)
+            r: Dict[str, Any] = {"phases": {}}
             try:
-                r = run_engine(a, profile, ds, plan, args.batch)
+                run_engine(a, profile, ds, plan, args.batch, args.legacy_refund_warmup, res=r)
+                r["verdict"] = "PASS"
             except BenchFailure as e:
                 failed = True
-                r = {"status": "wrong-answer", "reason": str(e)}
+                r.update(status="wrong-answer", verdict="FAIL", reason=str(e))
                 print(f"[bench] {profile:8s} {name:9s} WRONG ANSWER — {e}", file=sys.stderr, flush=True)
             except Exception as e:  # noqa: BLE001 — recorded and fails the run
                 failed = True
-                r = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
+                r.update(status="error", verdict="INVALID", reason=f"{type(e).__name__}: {e}")
                 print(f"[bench] {profile:8s} {name:9s} ERROR — {r['reason']}", file=sys.stderr, flush=True)
             out["results"][profile][name] = r
             if r.get("status") == "ok":
@@ -1122,7 +1133,7 @@ def main(argv=None) -> int:
         from compare_report import render
         with open(args.markdown, "w") as f:
             f.write(render(out))
-    return 1 if failed else 0
+    return 2 if missing else 1 if failed else 0
 
 
 if __name__ == "__main__":
