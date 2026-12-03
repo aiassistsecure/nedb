@@ -3674,6 +3674,10 @@ fn sql_engine_owns(sql: &str) -> bool {
             .map(|rewritten| sql_engine_owns(&rewritten)).unwrap_or(false);
     }
     let Ok(sel) = crate::sqlselect::parse(sql) else { return false };
+    owns_parsed_select(sql, &sel)
+}
+
+fn owns_parsed_select(sql: &str, sel: &crate::sqlselect::Select) -> bool {
     let touched = sel.base_relations();
     if touched.is_empty() {
         return translate(sql).is_err();
@@ -3801,7 +3805,7 @@ fn try_catalog_select(
     // subqueries; a walk over the top-level FROM list alone would route both
     // to the NQL path, which cannot parse them and would report an error that
     // sends the reader to fix the wrong thing.
-    if !sql_engine_owns(sql) {
+    if !owns_parsed_select(sql, &sel) {
         return Ok(None);
     }
 
