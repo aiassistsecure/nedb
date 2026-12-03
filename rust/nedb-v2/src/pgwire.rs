@@ -3951,6 +3951,15 @@ fn try_catalog_select(
         out
     };
 
+    if let Some(grouped) = db.and_then(|db| crate::covering::grouped_join(db, &sel, &temporal)) {
+        let mut plan = crate::sqlplan::Plan::default();
+        plan.notes.push(format!("Covering group aggregate (visible fact rows={}, dimension IDs={}, matched rows={}, groups={})",
+            grouped.facts, grouped.dimensions, grouped.matched, grouped.rows.len()));
+        let project = grouped.columns.iter().map(|c| Col::same(c)).collect();
+        return Ok(Some((Executed { rows: grouped.rows, project, has_rows: true,
+            tag: "SELECT".into(), tag_counts_rows: true }, plan)));
+    }
+
     let pushdown_prefilters: std::collections::HashMap<String, String> = {
         let refs: Vec<&crate::sqlselect::TableRef> = sel
             .from

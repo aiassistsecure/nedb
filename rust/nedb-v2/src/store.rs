@@ -109,6 +109,7 @@ pub(crate) fn decrypt(data: &[u8], dek: &Dek) -> Result<Vec<u8>> {
 
 /// Content-addressed, encrypted, tamper-evident object store.
 pub struct ObjectStore {
+    pub(crate) cover_disabled: std::sync::atomic::AtomicBool,
     pub(crate) temporal: crate::temporal::TemporalIndexes,
     root: PathBuf,
     dek:  Option<Dek>,
@@ -131,7 +132,7 @@ impl ObjectStore {
         } else {
             None
         };
-        Ok(Self { root, dek, mem: None, seg, temporal: Default::default() })
+        Ok(Self { root, dek, mem: None, seg, temporal: Default::default(), cover_disabled: Default::default() })
     }
 
     /// Create a pure in-memory object store — no disk, no files.
@@ -139,6 +140,7 @@ impl ObjectStore {
         Self {
             root: PathBuf::from(":memory:"),
             temporal: Default::default(),
+            cover_disabled: Default::default(),
             dek:  None,
             mem:  Some(Arc::new(dashmap::DashMap::new())),
             seg:  None,
@@ -338,7 +340,10 @@ impl ObjectStore {
     /// and in-memory modes.
     pub fn compact(&self, live: &std::collections::HashSet<String>) -> Result<crate::segment::CompactStats> {
         match self.seg {
-            Some(ref seg) => seg.compact(live),
+            Some(ref seg) => {
+                self.cover_disabled.store(true, std::sync::atomic::Ordering::Release);
+                seg.compact(live)
+            }
             None => Ok(crate::segment::CompactStats::default()),
         }
     }
@@ -358,6 +363,7 @@ impl ObjectStore {
             .filter(|(ok, _)| !*ok)
             .map(|(_, h)| h)
             .collect();
+        if !bad.is_empty() { self.cover_disabled.store(true, std::sync::atomic::Ordering::Release); }
         (ok, bad)
     }
 }

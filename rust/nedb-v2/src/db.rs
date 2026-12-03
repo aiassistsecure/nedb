@@ -121,6 +121,7 @@ pub struct ScanStatus {
 }
 
 pub struct Db {
+    pub(crate) projections: crate::covering::Projections,
     pub objects:        ObjectStore,
     pub id_index:       IdIndex,
     /// Parsed live objects by their immutable content hashes. History and
@@ -234,6 +235,7 @@ impl Db {
             graph:          GraphStore::in_memory(),
             root:           std::path::PathBuf::from(":memory:"),
             _dir_lock:      None,
+            projections: Default::default(),
             seq:            AtomicU64::new(0),
             head:           RwLock::new(String::new()),
             tip_hash:       RwLock::new((0, String::new())),
@@ -339,6 +341,7 @@ impl Db {
             graph,
             root: db_root.to_path_buf(),
             _dir_lock: dir_lock,
+            projections: Default::default(),
             seq:  AtomicU64::new(0),
             head: RwLock::new(String::new()),
             tip_hash: RwLock::new((0, String::new())),
@@ -2069,6 +2072,11 @@ impl Db {
     /// stage (S4) composes with.
     pub fn verify_object_batch(&self, items: &[crate::verify::VerifyItem]) -> Vec<bool> {
         self.verify_backend.verify_batch(items)
+    }
+
+    pub(crate) fn can_cover(&self) -> bool {
+        (self._dir_lock.is_some() || self.root == Path::new(":memory:"))
+            && !self.objects.cover_disabled.load(Ordering::Acquire)
     }
 
     pub fn verify(&self) -> (usize, Vec<String>) {

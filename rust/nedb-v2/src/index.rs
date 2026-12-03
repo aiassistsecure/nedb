@@ -162,6 +162,7 @@ fn decode_id(name: &str) -> String {
 /// Read path: `write_buf` checked first (latest value), then disk.
 /// This eliminates per-PUT `fs::rename` from the hot path, fixing concurrent write contention.
 pub struct IdIndex {
+    pub(crate) watches: crate::covering::PointerWatches,
     root:      PathBuf,
     /// In-memory store: (coll, id) → hash. None = disk-backed (normal mode).
     mem:       Option<Arc<dashmap::DashMap<(String, String), String>>>,
@@ -195,7 +196,7 @@ impl IdIndex {
     pub fn new(db_root: &Path) -> Result<Self> {
         let root = db_root.join("indexes");
         fs::create_dir_all(&root)?;
-        Ok(Self { root, mem: None, hydrated: OnceLock::new(), verified: AtomicBool::new(false), hydration_changes: None, write_buf: Arc::new(dashmap::DashMap::new()),
+        Ok(Self { watches: Default::default(), root, mem: None, hydrated: OnceLock::new(), verified: AtomicBool::new(false), hydration_changes: None, write_buf: Arc::new(dashmap::DashMap::new()),
                   flush_lock: std::sync::Mutex::new(()) })
     }
 
@@ -203,6 +204,7 @@ impl IdIndex {
     pub fn in_memory() -> Self {
         Self {
             root:      PathBuf::from(":memory:"),
+            watches: Default::default(),
             mem:       Some(Arc::new(dashmap::DashMap::new())),
             hydrated:  OnceLock::new(),
             verified: AtomicBool::new(false),
@@ -593,6 +595,81 @@ impl IdIndex {
         Some(h)
     }
 
+    // A covering scan must distinguish an unreadable pointer from an absent row.
+    // Serialize the inventory with WAL drains. Journal stamps cover foreground writes.
+    pub(crate) fn cover_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
+        let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.read_cover_pointer(coll, id)
+    }
+
+    fn read_cover_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
+        if self.mem.is_some() || self.hydrated.get().is_some() {
+            return Ok(self.get(coll, id));
+        }
+        let key = (coll.to_owned(), id.to_owned());
+        if let Some(entry) = self.write_buf.get(&key) {
+            return Ok(entry.value().clone());
+        }
+        let path = self.path(coll, id);
+        let mut result = fs::read_to_string(&path);
+        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            let raw = self.raw_path(coll, id);
+            if path != raw { result = fs::read_to_string(raw); }
+        }
+        match result {
+            Ok(data) => {
+                let hash = data.trim();
+                anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "invalid ID pointer");
+                Ok(Some(hash.to_owned()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn cover_snapshot(&self, coll: &str) -> Result<BTreeMap<String, String>> {
+        use std::collections::BTreeSet;
+        let _flush = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ids = BTreeSet::new();
+        let mut bytes = 0;
+        let mut add = |id: String| -> Result<()> {
+            bytes += id.len() + 160;
+            anyhow::ensure!(bytes <= 4 << 20, "covering pointer inventory exceeds budget");
+            ids.insert(id);
+            Ok(())
+        };
+        if let Some(mem) = &self.mem {
+            for entry in mem.iter().filter(|e| e.key().0 == coll) { add(entry.key().1.clone())?; }
+        } else if let Some(hydrated) = self.hydrated.get() {
+            if let Some(rows) = hydrated.get(coll) {
+                for id in rows.keys() { add(id.clone())?; }
+            }
+        } else {
+            match fs::read_dir(self.root.join(coll).join("id")) {
+                Ok(shards) => for shard in shards {
+                    let shard = shard?;
+                    if !shard.file_type()?.is_dir() { continue; }
+                    for entry in fs::read_dir(shard.path())? {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if !name.ends_with(".tmp") { add(decode_id(&name))?; }
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            for entry in self.write_buf.iter().filter(|e| e.key().0 == coll) {
+                add(entry.key().1.clone())?;
+            }
+        }
+        let mut pointers = BTreeMap::new();
+        for id in ids {
+            if let Some(hash) = self.read_cover_pointer(coll, &id)? { pointers.insert(id, hash); }
+        }
+        Ok(pointers)
+    }
+
     /// Set the current object hash for a document.
     /// Disk mode: writes to WAL buffer only (zero I/O on hot path).
     /// Background ticker flushes WAL to disk every 1s via Rayon.
@@ -602,6 +679,10 @@ impl IdIndex {
 
     /// Publish a live ID and return the replaced hash when hydrated.
     pub(crate) fn set_with_previous(&self, coll: &str, id: &str, hash: &str) -> Result<Option<String>> {
+        self.watches.publish(coll, id, || self.set_pointer(coll, id, hash))
+    }
+
+    fn set_pointer(&self, coll: &str, id: &str, hash: &str) -> Result<Option<String>> {
         if let Some(ref mem) = self.mem {
             mem.insert((coll.to_string(), id.to_string()), hash.to_string());
             return Ok(None);
@@ -705,6 +786,10 @@ impl IdIndex {
 
     /// Remove a live ID and return the removed hash when hydrated.
     pub(crate) fn remove_with_previous(&self, coll: &str, id: &str) -> Result<Option<String>> {
+        self.watches.publish(coll, id, || self.remove_pointer(coll, id))
+    }
+
+    fn remove_pointer(&self, coll: &str, id: &str) -> Result<Option<String>> {
         if let Some(ref mem) = self.mem {
             mem.remove(&(coll.to_string(), id.to_string()));
             return Ok(None);

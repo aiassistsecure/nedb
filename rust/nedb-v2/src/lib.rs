@@ -19,6 +19,7 @@
 //!   - Tamper-evident: BLAKE2b chain from MANIFEST → collection heads → nodes
 
 mod temporal;
+mod covering;
 pub mod store;
 pub mod verify;
 pub mod segment;

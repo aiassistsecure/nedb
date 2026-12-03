@@ -2084,7 +2084,7 @@ pub(crate) fn as_text(v: &Value) -> String {
     }
 }
 
-fn num(v: &Value) -> Option<f64> {
+pub(crate) fn num(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.parse().ok(),
@@ -2106,7 +2106,7 @@ fn num(v: &Value) -> Option<f64> {
 /// all, so that distinction is unrepresentable here whatever we choose.
 /// Rendering integral values as integers is the only self-consistent option
 /// available, and it is the one that matches the common case.
-fn from_f64(f: f64) -> Value {
+pub(crate) fn from_f64(f: f64) -> Value {
     if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
         return Value::Number((f as i64).into());
     }
