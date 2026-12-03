@@ -13,6 +13,8 @@
 name: Benchmark (provenance cost)
 
 on:
+  push:
+    branches: [measure/provenance-index-probes-v30-10-90]
   workflow_dispatch:
     inputs:
       rows:
@@ -109,9 +111,9 @@ jobs:
       - name: Run protocol A/B and provenance head-to-head
         run: |
           python bench/provenance_compare.py \
-            --rows "${{ inputs.rows }}" \
-            --ops "${{ inputs.ops }}" \
-            --batch "${{ inputs.batch }}" \
+            --rows "2000" \
+            --ops "400" \
+            --batch "100" \
             --require-all \
             --json provenance-results.json \
             --markdown provenance-results.md
