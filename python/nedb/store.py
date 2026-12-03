@@ -13,10 +13,53 @@ because the version history IS the operation log's effect, replayed.
 from __future__ import annotations
 
 import bisect
+import math
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
 TOMB = object()  # tombstone marker for deletes
+
+
+class _ValueHistory:
+    """First sequence per (field value, key). Resolution still uses the MVCC chain."""
+
+    def __init__(self):
+        self.first = {}
+        self.ordered = {}
+        self.charge = 0
+
+    def record(self, key, seq, value):
+        if not isinstance(value, (str, int, float, type(None))):
+            return False
+        if isinstance(value, float) and math.isnan(value):
+            return False
+        bucket = self.first.get(value)
+        if bucket is None:
+            bucket = self.first[value] = {}
+            self.ordered.clear()
+        if key not in bucket:
+            self.charge += 256 + 4 * (len(key) + (len(value) if isinstance(value, str) else 0))
+            if self.charge > 4 * 1024 * 1024:
+                return False
+            bucket[key] = seq
+        return True
+
+    def candidates(self, operator, value, seq):
+        if operator == "=":
+            values = (value,)
+        else:
+            # Python compares text to text and numbers to numbers. A bool
+            # shares its numeric bucket with 0 or 1, as in query.cmp.
+            domain = str if isinstance(value, str) else (int, float)
+            if not isinstance(value, domain):
+                return None
+            if domain not in self.ordered:
+                self.ordered[domain] = sorted(v for v in self.first if isinstance(v, domain))
+            ordered = self.ordered[domain]
+            split = bisect.bisect_left if operator in ("<", ">=") else bisect.bisect_right
+            pos = split(ordered, value)
+            values = ordered[:pos] if operator in ("<", "<=") else ordered[pos:]
+        return {key for v in values for key, first in self.first.get(v, {}).items() if first <= seq}
 
 
 class MVCCStore:
@@ -26,54 +69,34 @@ class MVCCStore:
         self._v: Dict[str, List[Tuple[int, Any]]] = {}
         self._seqs: Dict[str, List[int]] = {}  # parallel seq list for bisect
 
-    def historical_eq(self, coll: str, field: str, value: Any, seq: int):
-        """Return candidate keys in the requested field's historical value bucket."""
-        if not isinstance(value, (str, int, float, bool, type(None))):
+    def historical_candidates(self, coll, field, operator, value, seq):
+        if not isinstance(value, (str, int, float, type(None))):
             return None
         with self._history_lock:
             fields = self._historical.get(coll, {})
             if field not in fields:
                 if sum(len(group) for group in self._historical.values()) >= 8:
                     return None
+                index = _ValueHistory()
                 self._historical[coll] = fields
-                fields[field] = ({}, 0)
+                fields[field] = index
                 prefix = coll + ":"
                 for key, chain in self._v.items():
                     if key.startswith(prefix):
                         for version, doc in chain:
-                            if doc is not TOMB:
-                                self._remember(fields, field, key, version, doc)
-                            if fields[field] is None:
+                            if doc is not TOMB and not index.record(key, version, doc.get(field)):
+                                fields[field] = None
                                 return None
-            state = fields[field]
-            if state is None:
-                return None
-            return {k for k, first in state[0].get(value, {}).items() if first <= seq}
-
-    @staticmethod
-    def _remember(fields, field, key, seq, doc):
-        state = fields[field]
-        if state is None:
-            return
-        buckets, charge = state
-        value = doc.get(field)
-        if not isinstance(value, (str, int, float, bool, type(None))):
-            fields[field] = None
-            return
-        bucket = buckets.setdefault(value, {})
-        if key not in bucket:
-            charge += 256 + 4 * (len(key) + (len(value) if isinstance(value, str) else 0))
-            if charge > 4 * 1024 * 1024:
-                fields[field] = None
-                return
-            bucket[key] = seq
-            fields[field] = (buckets, charge)
+            index = fields[field]
+            return index.candidates(operator, value, seq) if index is not None else None
 
     def put(self, key: str, value: Any, seq: int) -> None:
         with self._history_lock:
             fields = self._historical.get(key.partition(":")[0], {})
             for field in fields:
-                self._remember(fields, field, key, seq, value)
+                index = fields[field]
+                if index is not None and not index.record(key, seq, value.get(field)):
+                    fields[field] = None
             self._v.setdefault(key, []).append((seq, value))
             self._seqs.setdefault(key, []).append(seq)
 

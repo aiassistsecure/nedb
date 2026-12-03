@@ -949,8 +949,10 @@ class NEDB:
 
         if as_of is not None and ":" not in coll and not isinstance(store, _pstore.PortalStoreView):
             for field, operator, value in where:
-                if operator == "=" and self.indexes.has_eq(coll, field):
-                    candidates = store.historical_eq(coll, field, value, as_of)
+                if operator in ("=", "<", "<=", ">", ">=") and (
+                    self.indexes.has_eq(coll, field) or (coll, field, "ordered") in self.indexes.config
+                ):
+                    candidates = store.historical_candidates(coll, field, operator, value, as_of)
                     if candidates is not None:
                         break
 
