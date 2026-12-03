@@ -22,15 +22,19 @@ struct Postings {
     charge: usize,
 }
 
-#[derive(Default)]
 struct Field {
     postings: Mutex<Option<Postings>>,
+    building: Mutex<()>,
     complete: OnceLock<bool>,
 }
 
 impl Field {
     fn new() -> Self {
-        Self { postings: Mutex::new(Some(Postings::default())), complete: OnceLock::new() }
+        Self {
+            postings: Mutex::new(Some(Postings::default())),
+            building: Mutex::new(()),
+            complete: OnceLock::new(),
+        }
     }
 
     fn record(&self, node: &Node, name: &str) -> bool {
@@ -97,24 +101,35 @@ impl TemporalIndexes {
                     .or_insert_with(|| Arc::new(Field::new())))
             }
         };
-        if !*field.complete.get_or_init(|| {
-            let ok = build(&mut |n| n.coll != coll || field.record(n, name)).is_ok();
-            if !ok { *field.postings.lock() = None; }
-            ok
-        }) { return None; }
+        if field.complete.get().is_none() {
+            // The first reader builds the index. Concurrent readers can still
+            // use the version chains instead of waiting on index I/O.
+            let _build = field.building.try_lock()?;
+            field.complete.get_or_init(|| {
+                let ok = build(&mut |n| n.coll != coll || field.record(n, name)).is_ok();
+                if !ok {
+                    *field.postings.lock() = None;
+                }
+                ok
+            });
+        }
+        if field.complete.get() != Some(&true) {
+            return None;
+        }
         let state = field.postings.lock();
         let values = &state.as_ref()?.values;
         let mut ids = BTreeSet::new();
-        let mut collect = |bucket: &BTreeMap<String, u64>| {
-            ids.extend(bucket.iter().filter(|(_, first)| **first <= seq).map(|(id, _)| id.clone()));
-        };
         match lookup {
             Lookup::Values(keys) => {
                 for key in keys {
-                    if let Some(bucket) = values.get(&OrderedValue::from(key)) { collect(bucket); }
+                    if let Some(bucket) = values.get(&OrderedValue::from(key)) {
+                        ids.extend(eligible_ids(bucket, seq));
+                    }
                     // Equality equates signed zeros; the ordering distinguishes them.
                     if let Some(zero) = key.as_f64().filter(|v| *v == 0.0) {
-                        if let Some(bucket) = values.get(&OrderedValue::Number(-zero)) { collect(bucket); }
+                        if let Some(bucket) = values.get(&OrderedValue::Number(-zero)) {
+                            ids.extend(eligible_ids(bucket, seq));
+                        }
                     }
                 }
             }
@@ -125,9 +140,16 @@ impl TemporalIndexes {
                         return Some(Vec::new());
                     }
                 }
-                for (_, bucket) in values.range((lo, hi)) { collect(bucket); }
+                for (_, bucket) in values.range((lo, hi)) {
+                    ids.extend(eligible_ids(bucket, seq));
+                }
             }
         }
-        Some(ids.into_iter().collect())
+        Some(ids.into_iter().cloned().collect())
     }
+}
+
+
+fn eligible_ids(bucket: &BTreeMap<String, u64>, seq: u64) -> impl Iterator<Item = &String> {
+    bucket.iter().filter_map(move |(id, first)| (*first <= seq).then_some(id))
 }

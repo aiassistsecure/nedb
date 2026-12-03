@@ -4158,8 +4158,8 @@ fn try_catalog_select(
         if !known && !sel.joins.is_empty() {
             return Ok(None);
         }
-        if scan.is_plain() && pre.is_none() && sel.joins.iter().any(|j| catalog_name(&j.table.name) == cname) {
-            return Ok(Some(Box::new(crate::relation::LiveJoinInput::new(Arc::clone(db), scan))));
+        if scan.can_probe_join() && pre.is_none() && sel.joins.iter().any(|j| catalog_name(&j.table.name) == cname) {
+            return Ok(Some(Box::new(crate::relation::JoinInput::new(Arc::clone(db), scan))));
         }
         Ok(Some(crate::sqlselect::from_vec(crate::relation::read_json(db, &scan))))
     };

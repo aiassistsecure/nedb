@@ -195,14 +195,14 @@ impl ObjectStore {
             let content = mem.get(hash)
                 .map(|v| v.clone())
                 .ok_or_else(|| anyhow::anyhow!("object not found in memory: {}", hash))?;
-            return self.decode(content, hash);
+            return self.decode(&content, hash);
         }
 
         // v3 segment mode: try segments first (self-verifying), then fall back
         // to the loose-object path so existing v2 data stays readable.
         if let Some(ref seg) = self.seg {
             if let Some(content) = seg.get(hash)? {
-                return self.decode(content, hash);
+                return self.decode(&content, hash);
             }
             // miss → fall through to loose objects (dual-read migration)
         }
@@ -215,18 +215,22 @@ impl ObjectStore {
         if actual != hash {
             bail!("object {} tampered: expected {} got {}", hash, hash, actual);
         }
-        self.decode(c, hash)
+        self.decode(&c, hash)
     }
 
     /// Decrypt (if a DEK is set) and deserialize raw content bytes into a Node.
     /// Hash verification is the caller's responsibility (done before this for the
     /// loose path; inside SegmentStore::get for the segment path; trusted for mem).
-    fn decode(&self, content: Vec<u8>, hash: &str) -> Result<Node> {
+    fn decode(&self, content: &[u8], hash: &str) -> Result<Node> {
+        let decrypted;
         let raw = match &self.dek {
-            Some(dek) => decrypt(&content, dek)?,
-            None      => content,
+            Some(dek) => {
+                decrypted = decrypt(content, dek)?;
+                decrypted.as_slice()
+            }
+            None => content,
         };
-        let mut node: Node = serde_json::from_slice(&raw)
+        let mut node: Node = serde_json::from_slice(raw)
             .context("deserialize node")?;
         if node.hash.is_empty() {
             node.hash = hash.to_string();
@@ -243,9 +247,11 @@ impl ObjectStore {
             Ok(())
         };
         if let Some(mem) = &self.mem {
-            // Release each shard guard before calling read on the same map.
-            for hash in mem.iter().map(|entry| entry.key().clone()).collect::<Vec<_>>() {
-                read(&hash, visit)?;
+            for entry in mem.iter() {
+                // The bytes are immutable. Decode the held entry directly to
+                // avoid a second lookup while this shard guard is held.
+                let node = self.decode(entry.value().as_slice(), entry.key())?;
+                anyhow::ensure!(visit(&node), "temporal index capacity exceeded");
             }
             return Ok(());
         }
