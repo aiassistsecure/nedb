@@ -203,20 +203,7 @@ impl Table {
         }
     }
 
-    fn inventory(db: &Db, coll: &str) -> anyhow::Result<BTreeMap<String, Heads>> {
-        Ok(Self::merge_heads(db.id_index.cover_snapshot(coll)?, db.del_index.cover_snapshot(coll)?))
-    }
-
-    fn merge_heads(live: BTreeMap<String, String>, grave: BTreeMap<String, String>)
-        -> BTreeMap<String, Heads> {
-        let mut heads = BTreeMap::<String, Heads>::new();
-        for (id, hash) in live { heads.entry(id).or_default().0 = Some(hash); }
-        for (id, hash) in grave { heads.entry(id).or_default().1 = Some(hash); }
-        heads
-    }
-
-    fn refresh(&mut self, db: &Db, allowance: usize,
-               inventory: Option<((u64,u64), anyhow::Result<BTreeMap<String, Heads>>)>) -> Option<()> {
+    fn refresh(&mut self, db: &Db, allowance: usize) -> Option<()> {
         if self.disabled { return None; }
         let stamp = self.current();
         if self.stamp == Some(stamp) { return Some(()); }
@@ -239,13 +226,13 @@ impl Table {
             self.rows.clear();
             self.by_value.clear();
             self.bytes = 0;
-            let incoming = match inventory {
-                Some((at, records)) if at == stamp => records,
-                _ => Self::inventory(db, &self.coll),
-            };
-            match incoming {
-                Ok(records) => heads = records,
-                Err(_) => return self.decline(),
+            let Ok(live) = db.id_index.cover_snapshot(&self.coll) else { return self.decline() };
+            for (id, hash) in live {
+                heads.entry(id).or_default().0 = Some(hash);
+            }
+            let Ok(grave) = db.del_index.cover_snapshot(&self.coll) else { return self.decline() };
+            for (id, hash) in grave {
+                heads.entry(id).or_default().1 = Some(hash);
             }
         }
         for id in heads.keys() { self.remove_row(id); }
@@ -308,36 +295,22 @@ impl Projections {
         tables.iter().position(|t| t.coll == coll && t.fields == fields && t.filter_column == filter)
     }
 
-    fn slot(tables: &mut Vec<Table>, db: &Db, coll: &str, fields: &[String], filter: Option<usize>) -> Option<usize> {
-        if let Some(i) = Self::position(tables, coll, fields, filter) { return Some(i); }
-        if tables.len() >= MAX_TABLES { return None; }
-        tables.push(Table {
-            coll: coll.into(), fields: fields.to_vec(), filter_column: filter,
-            by_value: BTreeMap::new(), rows: BTreeMap::new(), bytes: 0,
-            live: db.id_index.watches.watch(coll)?, grave: db.del_index.watches.watch(coll)?,
-            stamp: None, disabled: false,
-        });
-        Some(tables.len() - 1)
-    }
-
-    fn refresh_pair(tables: &mut [Table], db: &Db, fact: usize, dim: usize) -> Option<()> {
-        let (f, d) = (&tables[fact], &tables[dim]);
-        if f.disabled || d.disabled { return None; }
-        let (facts, dims) = if f.stamp.is_none() && d.stamp.is_none() {
-            let sf = f.current();
-            let sd = d.current();
-            match (db.id_index.cover_pair(&f.coll, &d.coll), db.del_index.cover_pair(&f.coll, &d.coll)) {
-                (Ok((fl, dl)), Ok((fg, dg))) => (Some((sf, Ok(Table::merge_heads(fl, fg)))),
-                                                  Some((sd, Ok(Table::merge_heads(dl, dg))))),
-                _ => (None, None),
+    fn prepare(tables: &mut Vec<Table>, db: &Db, coll: &str, fields: &[String], filter: Option<usize>) -> Option<()> {
+        let i = match Self::position(tables, coll, fields, filter) {
+            Some(i) => i,
+            None => {
+                if tables.len() >= MAX_TABLES { return None; }
+                tables.push(Table {
+                    coll: coll.into(), fields: fields.to_vec(), filter_column: filter, by_value: BTreeMap::new(), rows: BTreeMap::new(), bytes: 0,
+                    live: db.id_index.watches.watch(coll)?, grave: db.del_index.watches.watch(coll)?,
+                    stamp: None, disabled: false,
+                });
+                tables.len() - 1
             }
-        } else { (None,None) };
-        for (i, inventory) in [(fact, facts), (dim, dims)] {
-            let occupied: usize = tables.iter().enumerate().filter(|(j, _)| *j != i)
-                .map(|(_, table)| table.bytes).sum();
-            tables[i].refresh(db, MAX_BYTES.checked_sub(occupied)?, inventory)?;
-        }
-        Some(())
+        };
+        let occupied: usize = tables.iter().enumerate().filter(|(j, _)| *j != i)
+            .map(|(_, table)| table.bytes).sum();
+        tables[i].refresh(db, MAX_BYTES.checked_sub(occupied)?)
     }
 }
 
@@ -419,9 +392,8 @@ pub(crate) fn grouped_join(db: &Db, sel: &Select, times: &HashMap<String, u64>) 
         if ready(&tables, &fact.name, &fields, filter_column).is_none() || ready(&tables, &dim.name, &dim_fields, None).is_none() {
             drop(tables);
             let mut tables = cache.try_write()?;
-            let fi = Projections::slot(&mut tables, db, &fact.name, &fields, filter_column)?;
-            let di = Projections::slot(&mut tables, db, &dim.name, &dim_fields, None)?;
-            Projections::refresh_pair(&mut tables, db, fi, di)?;
+            Projections::prepare(&mut tables, db, &fact.name, &fields, filter_column)?;
+            Projections::prepare(&mut tables, db, &dim.name, &dim_fields, None)?;
         }
     }
     let tables = cache.try_read()?;
