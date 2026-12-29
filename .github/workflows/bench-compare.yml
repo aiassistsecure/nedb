@@ -34,6 +34,10 @@ on:
         description: "Open a PR updating docs/BENCHMARKS.md with the results"
         type: boolean
         default: true
+      speed_flags:
+        description: "Export the NEDB speed flags for the NEDB legs (DAG_V3, PORTAL_READS, HYDRATION, FAST_FSYNC, FLUSH_MS=off) — Option A clean set: no SHARED_OPEN, no WRITE_VECTORS"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -109,6 +113,12 @@ jobs:
 
       # ── the run ────────────────────────────────────────────────────────────
       - name: Run the head-to-head
+        env:
+          NEDB_DAG_V3: ${{ inputs.speed_flags && '1' || '0' }}
+          NEDB_PORTAL_READS: ${{ inputs.speed_flags && '1' || '0' }}
+          NITRO_NEDB_HYDRATION: ${{ inputs.speed_flags && 'true' || 'false' }}
+          NEDB_FAST_FSYNC: ${{ inputs.speed_flags && '1' || '0' }}
+          NEDB_FLUSH_MS: ${{ inputs.speed_flags && 'off' || '1000' }}
         run: |
           python bench/compare.py \
             --orders "${{ inputs.orders }}" --ops "${{ inputs.ops }}" \
